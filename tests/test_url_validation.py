@@ -9,10 +9,21 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot
+import netsafe
+
+PUBLIC = [(2, 1, 6, "", ("93.184.216.34", 80))]
 
 
 class TestUrlValidation(unittest.TestCase):
     """Tests for _is_internal_or_invalid_url."""
+
+    def setUp(self):
+        # Names resolve to a public address unless a test says otherwise (no real DNS in unit tests)
+        netsafe.clear_dns_cache()
+        p = unittest.mock.patch("socket.getaddrinfo", return_value=PUBLIC)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(netsafe.clear_dns_cache)
 
     def _check(self, url: str, expected: bool):
         result = bot._is_internal_or_invalid_url(url)
@@ -121,14 +132,14 @@ class TestUrlValidation(unittest.TestCase):
         mock_getaddrinfo.return_value = [
             (2, 1, 6, "", ("10.0.0.1", 80))
         ]
-        self.assertFalse(bot._is_valid_image_url("https://malicious-cdn.org/avatar.jpg"))
+        self.assertFalse(bot._is_valid_image_url("https://malicious-cdn.org/avatar.jpg", resolve=True))
 
     @unittest.mock.patch("socket.getaddrinfo")
     def test_image_url_dns_resolving_to_loopback_ip(self, mock_getaddrinfo):
         mock_getaddrinfo.return_value = [
             (2, 1, 6, "", ("127.0.0.1", 80))
         ]
-        self.assertFalse(bot._is_valid_image_url("https://rebinding.evil.org/photo.png"))
+        self.assertFalse(bot._is_valid_image_url("https://rebinding.evil.org/photo.png", resolve=True))
 
     def test_keep_command_rejects_internal_urls(self):
         mock_bot = unittest.mock.MagicMock()

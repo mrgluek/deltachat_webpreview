@@ -4,6 +4,20 @@ services:
     build: .
     init: true
     restart: always
+    # Hardening (2.33.0): the entrypoint starts as root only to chown the mounted directories and
+    # then drops all privileges; the root file system is read-only, /tmp is a size-limited tmpfs.
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=384m,mode=1777
+    pids_limit: 512
     logging:
       driver: json-file
       options:
@@ -11,7 +25,7 @@ services:
         max-file: "3"
     volumes:
       - ./data:/app/data
-      - ./webpreview:/root/.config/webpreview
+      - ./webpreview:/home/app/.config/webpreview
     environment:
       - DC_DB_DIR=/app/data
       - DB_PATH=/app/data/webpreview.db
@@ -49,6 +63,18 @@ services:
       - INSTAGRAM_PROXY_URL=${INSTAGRAM_PROXY_URL:-}
       - DELETE_DEVICE_AFTER=${DELETE_DEVICE_AFTER:-3600}
       - DOWNLOAD_LIMIT=${DOWNLOAD_LIMIT:-65536}
+      - WEB_JOB_SLOTS=${WEB_JOB_SLOTS:-4}
+      - MONOLITH_SLOTS=${MONOLITH_SLOTS:-1}
+      - JOB_QUEUE_LIMIT=${JOB_QUEUE_LIMIT:-24}
+      - HEAVY_HOURLY_GLOBAL=${HEAVY_HOURLY_GLOBAL:-200}
+      - HEAVY_HOURLY_CHAT=${HEAVY_HOURLY_CHAT:-40}
+      - KEEP_HOURLY_LIMIT=${KEEP_HOURLY_LIMIT:-30}
+      - CACHE_MAX_MB=${CACHE_MAX_MB:-1024}
+      - MIN_FREE_DISK_PERCENT=${MIN_FREE_DISK_PERCENT:-10}
+      - JINA_DAILY_LIMIT=${JINA_DAILY_LIMIT:-400}
+      - JINA_USER_DAILY_LIMIT=${JINA_USER_DAILY_LIMIT:-40}
+      - JINA_CRAWL_PROXY_URL=${JINA_CRAWL_PROXY_URL:-}
+      - CHAT_SETTINGS_POLICY=${CHAT_SETTINGS_POLICY:-admin}
     deploy:
       resources:
         limits:

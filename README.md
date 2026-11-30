@@ -89,7 +89,7 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `GEMINI_TIME_BUDGET` | Total seconds the whole Gemini chain may spend before handing over to OpenRouter. The chain also stops after 2 timeouts in a row. | `30` |
 | `OPENROUTER_API_KEY` | Optional [OpenRouter](https://openrouter.ai/keys) API key. Used as the last-resort fallback when every Gemini model fails (or as the only AI backend if `GEMINI_API_KEY` is empty). Text and images only — voice/audio summaries still require Gemini. | *(Empty)* |
 | `OPENROUTER_MODELS` | Optional comma-separated OpenRouter models tried in order (each empty answer is retried once, the whole chain is capped at 60s). Answers from moderation classifiers (`*safety*`, `*guard*`) are discarded. Every AI reply names the model that produced it, e.g. `🤖 **AI** *(gemini-3.8-flash)*:`. | `nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3-super-120b-a12b:free,qwen/qwen3.8-27b:free,google/gemma-4-31b-it:free,dots-studio/dots-3-note-preview:free,openrouter/free` |
-| `PROXY_URL` | Optional proxy server URL to route matching domains through (e.g. `http://127.0.0.1:8118` or `socks5://127.0.0.1:9050`). `RU_PROXY` is also recognized as an alias. This proxy is also passed to Jina Reader via `X-Proxy-Url` to route Jina's crawler for matching domains. | *(Empty)* |
+| `PROXY_URL` | Optional proxy server URL to route matching domains through (e.g. `http://127.0.0.1:8118` or `socks5://127.0.0.1:9050`). `RU_PROXY` is also recognized as an alias. It is **not** sent to Jina or any other third party (since 2.33.0); `/archive` reaches it through the bot's local filtering proxy, so monolith never sees the credentials. | *(Empty)* |
 | `RU_PROXY` | Optional alias for `PROXY_URL` (shares configuration with YT Bot). | *(Empty)* |
 | `PROXY_DOMAINS` | Comma-separated list of domain suffixes to route via `PROXY_URL`. Automatically supports Cyrillic/internationalized domains and Punycode (e.g. `.ru, .su, .рф`). | `.ru` |
 | `INSTAGRAM_PROXY_URL` | Optional dedicated proxy URL (e.g. home residential router) for routing Instagram/OGInstagram requests and preview image downloads to bypass Cloudflare/datacenter IP limits. | *(Empty)* |
@@ -100,12 +100,35 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `ARCHIVE_TODAY_PROXY_URL` | Optional dedicated proxy URL (e.g. `socks5://127.0.0.1:9050` or `http://proxy:8080`) to route Archive.today & Ghostarchive requests through to bypass Cloudflare/datacenter 429/403 blocks (falls back to `PROXY_URL` if set). | *(Empty)* |
 | `WAYBACK_ACCESS_KEY` | Optional Internet Archive S3 Access Key for authenticated [SPN2 API](https://archive.org/account/s3.php) saves (bypasses anonymous 403 blocks & raises rate limits). | *(Empty)* |
 | `WAYBACK_SECRET_KEY` | Optional Internet Archive S3 Secret Key for authenticated [SPN2 API](https://archive.org/account/s3.php) saves. | *(Empty)* |
+| `JINA_CRAWL_PROXY_URL` | Optional proxy that Jina's own crawler should use for domains in `PROXY_DOMAINS` (sent to Jina as `X-Proxy-Url`). Only set a proxy you are happy to share with Jina; `PROXY_URL` is never sent. | *(Empty)* |
+| `JINA_DAILY_LIMIT` | Jina Reader calls per 24 h for all users together (`0` = no limit). | `400` |
+| `JINA_USER_DAILY_LIMIT` | Jina Reader calls per 24 h for one user (`0` = no limit). | `40` |
+| `WEB_JOB_SLOTS` | Preview, download, archive and summary jobs that run at the same time. | `4` |
+| `MONOLITH_SLOTS` | `/archive` and `/previewjs` runs (monolith processes) at the same time. | `1` |
+| `JOB_QUEUE_LIMIT` | Running plus waiting jobs; further requests get a ⏱ reaction instead of piling up. | `24` |
+| `HEAVY_HOURLY_GLOBAL` | `/preview`, `/archive`, `/webxdc`, `/download` and `/keep` jobs per hour, all chats together. | `200` |
+| `HEAVY_HOURLY_CHAT` | The same, per chat. | `40` |
+| `KEEP_HOURLY_LIMIT` | Submissions to archive.org / archive.today per hour for non-admins (`/keep`, 🏛️). | `30` |
+| `CACHE_MAX_MB` | Size cap of `data/cache`; `/download` is refused above it and the hourly cleaner deletes the oldest files down to 80 %. | `1024` |
+| `MIN_FREE_DISK_PERCENT` | `/download` is refused when less than this share of the disk is free (`0` = off). | `10` |
+| `CHAT_SETTINGS_POLICY` | Who may change `/webpreview on\|off` and `/lang` in a group: `admin` (the bot administrator; in a 1:1 chat the user always may) or `members` (every member, the old behavior). | `admin` |
 | `DELETE_DEVICE_AFTER` | Local message retention duration (in seconds) in the bot database. | `3600` (1 hour) |
 | `DOWNLOAD_LIMIT` | Automatic download limit for incoming message attachments (in bytes). At `1` the core also defers every plain text message, which delays replies. | `65536` (64 KB) |
 
 > [!TIP]
 > **Internet Archive SPN2 API (`WAYBACK_ACCESS_KEY` & `WAYBACK_SECRET_KEY`)**:
 > Unauthenticated Save Page Now requests can occasionally hit `403 Forbidden` or strict rate limits. Adding free S3 keys from [archive.org/account/s3.php](https://archive.org/account/s3.php) enables authenticated Save Page Now 2 (SPN2) API requests (`POST https://web.archive.org/save/` with `Authorization: LOW <access_key>:<secret_key>`), polling task statuses until snapshot completion with prioritized processing.
+
+## Security and Limits
+
+The bot fetches addresses chosen by chat members, so the fetching code is built to stay on the public internet and to stay small:
+
+- **Destinations:** private, loopback, link-local, CGNAT (`100.64.0.0/10`), Docker and all other non-global addresses, in IPv4, IPv6 and mapped forms, are refused. A name is resolved once, every address is checked, and the connection goes to the checked address (DNS rebinding cannot swap it); a DNS error blocks the request. `/archive` and `/previewjs` run `monolith` behind a local filtering proxy that applies the same rules to every page asset and redirect, with a minimal environment (no API keys, no proxy credentials).
+- **Sizes and time:** pages are read up to 2 MB, images up to 10 MB and 40 megapixels (animations over 60 frames keep their first frame), API answers up to 4 MB, `/download` up to 50 MB; every fetch also has a total deadline.
+- **Work:** the limits in the table above cap concurrent jobs, hourly heavy jobs, archive submissions, Jina calls and the disk the cache may use. A page can make the bot fetch at most 30 images.
+- **Admin:** once an admin fingerprint is stored, only that key is admin; the address counts only until a fingerprint is stored.
+- **Container:** runs as the unprivileged user `app` (uid 10001) with a read-only root file system, all capabilities dropped, `no-new-privileges`, and a pinned SHA-256 for the monolith binary. The entrypoint starts as root only to `chown` `./data` and `./webpreview` to uid 10001 on the first start after an upgrade (a one-time change of the owner of those host directories), then drops privileges.
+- `/archive` keeps the page's own JavaScript on purpose; open archives only if you trust them as much as the page.
 
 ## Commands
 
@@ -178,6 +201,9 @@ The repository ships with a comprehensive `tests/` directory with `unittest` sui
 | `tests/test_proxy_and_jina.py` | Proxy routing, Jina headers, `_is_valid_image_url` (skipping `blob:`, `data:`, localhost, internal IPs, SVGs), octet-stream logic, cache saving, OG fallback |
 | `tests/test_webpreview.py` | `/webpreview` command, DB status checks, and `on_new_message` auto-preview toggling |
 | `tests/test_image_compression.py` | Animated GIF / WebP frame iteration, animation preservation, and image resizing |
+| `tests/test_netsafe.py` | Blocked address ranges (private, loopback, link-local, CGNAT, IPv6 forms), fail-closed DNS, connections pinned to the validated address (DNS rebinding), response byte caps and total deadline, the local filtering proxy for monolith (CONNECT, plain GET, upstream proxy credentials, byte budget) |
+| `tests/test_audit_fixes.py` | Security and load audit of 2.32.6: direct image links on a worker, image bombs, concurrency and hourly budgets, disk cap, image fetch cap, Jina budgets, admin check by fingerprint, HTML/WebXDC escaping, URL-hash collisions, RPC and database counts per message, per-chat settings authorization, table pruning, container hardening, caption injection |
+| `tests/load_measure.py` | Not a test: before/after counts (RPC calls, database connections, DNS and network calls on the event thread, CPU) for 1,000 link messages; run it in two checkouts to compare |
 | `tests/test_auto_account.py` | Automatic account creation on `serve` without a configured account (mocked RPC) |
 
 To run locally (inside the virtualenv):

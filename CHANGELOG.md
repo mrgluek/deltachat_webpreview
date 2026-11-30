@@ -4,6 +4,51 @@ All notable changes to the Delta Chat WebPreview Bot will be documented in this 
 
 ## [Unreleased]
 
+## [2.33.0] - 2026-11-30
+
+Security and load release: all 15 findings of the 2026-11-30 audit of 2.32.6.
+
+### Security
+- **`/archive` and `/previewjs` can no longer reach internal addresses.** monolith fetched every page asset and followed every redirect by itself, so a page could pull `http://172.17.0.1/…` or any host-only service into the file the bot sent back. monolith now runs behind a small local filtering proxy that resolves each destination once, refuses private, loopback, link-local, CGNAT (`100.64.0.0/10`), Docker and all other non-global addresses (IPv6 and mapped forms too) and connects to the checked address. Its environment holds no API keys and no proxy credentials: the proxy chains to `PROXY_URL` / `JINA_PROXY_URL` itself. Checked with the real monolith in the container: a page with an internal stylesheet, iframe and image embedded the secret before and does not now.
+- **DNS rebinding and address gaps closed.** Every fetch resolves the name once, validates all addresses and connects to the validated address (SNI and certificate checks keep the host name); `100.64.0.0/10` and everything that is not a global address is blocked; a DNS error blocks the request instead of allowing it. `OGINSTAGRAM_HOST` may resolve to a private address only when set to something other than the public default.
+- **Admin by fingerprint only once one is stored.** An address match no longer makes a sender admin when `admin_dc_fingerprint` is set; the address still works until the first fingerprint is stored.
+- **Reader HTML and WebXDC:** title, URL and domain are HTML-escaped, the page body loses script-like tags, `on*` attributes and `javascript:` targets, and the template carries a Content-Security-Policy.
+- `PROXY_URL` is no longer sent to Jina. Set `JINA_CRAWL_PROXY_URL` to give Jina's crawler a proxy on purpose.
+- Captions: page titles and file names have `[`/`]` turned into parentheses, line breaks and bidi controls removed, and are cut to 200 characters.
+- `/webpreview on|off` and `/lang <code>` in a group now need the bot administrator (a 1:1 chat user may always change their own chat; `CHAT_SETTINGS_POLICY=members` restores the old behavior). The reply names who changed it.
+- Container: runs as the unprivileged user `app` (uid 10001), read-only root file system with a 384 MB `/tmp`, all capabilities dropped, `no-new-privileges`, and a pinned SHA-256 for the monolith download.
+
+### Fixed
+- A direct image link no longer blocks the bot. It was downloaded and converted on the single event thread before the rate limit and the exclusion list were checked, with no size or time limit. It now runs on a worker after both checks, with a 10 MB cap, a 20 s total deadline, and its temp directory is deleted after sending.
+- Every fetch has a byte cap and a total deadline (pages 2 MB, images 10 MB, API answers 4 MB, `/download` 50 MB and 180 s). Images over 40 megapixels are refused and animations over 60 frames keep one frame (decompression bombs). monolith output over 50 MB is rejected before it is parsed.
+- A URL-hash collision could loop forever while holding the global database lock (11 URLs sharing the first 8 hex digits). Keys are now re-hashed with an attempt number, at most 32 times, and then refused with an error.
+- Cache files are named with the URL hash, so two pages of one domain made in the same second no longer share a file.
+
+### Changed
+- **Limits on work (new settings, see README):** `WEB_JOB_SLOTS=4` jobs at once, `MONOLITH_SLOTS=1`, `JOB_QUEUE_LIMIT=24` (more requests get ⏱), `HEAVY_HOURLY_GLOBAL=200` and `HEAVY_HOURLY_CHAT=40` per hour, `KEEP_HOURLY_LIMIT=30`, `CACHE_MAX_MB=1024` and `MIN_FREE_DISK_PERCENT=10` for `/download`. `/keep` is rate limited like the other commands.
+- Jina budget: `JINA_DAILY_LIMIT=400` calls per day and `JINA_USER_DAILY_LIMIT=40` per user. A missing preview image alone no longer triggers a Jina call.
+- A page can make the bot fetch at most 30 images (same URL once; other User-Agents are not tried after a 404).
+- Load: the YT Bot / TG Bridge check reads the members of a chat once per 10 minutes with one batch call (was two RPCs per member, twice, on every link) and is reset by member changes; the admin answer is cached for a minute and looked up only for users who are rate limited; no DNS on the event thread; `/stats` no longer calls Jina in the handler and is rate limited.
+- Housekeeping: `url_hashes` rows are pruned after 30 days; greeted flags moved from `config` into their own table (migrated on start); the Invidious domain list is capped at 200; stale temp directories and the oldest cache files over the size cap are removed by the hourly cleaner.
+
+### Measured (generated dataset: 1,000 link messages over 200 chats, one of 500 members, others 20; fake RPC, fresh database; `tests/load_measure.py`)
+
+| Per message on the event thread | 2.32.6 | 2.33.0 |
+|---|---|---|
+| RPC calls | 50.8 | 2.4 |
+| RPC calls per link in a 500-member group | 1,006 | 2.1 |
+| Database connections | 4.0 | 3.0 |
+| DNS lookups | 1.0 | 0 |
+| Direct image link downloaded on the event thread | yes | no |
+| CPU | 1.30 ms | 0.89 ms |
+| RPC calls for 1,000 rate-limit checks of distinct users | 2,001 | 0 |
+| RPC calls for 1,000 admin checks of one user | 2,001 | 2 |
+| Bytes read from a 300 MB stream (page / image) | 314,572,800 / 314,572,800 | 4,194,306 / 10,485,761 |
+| 11 URLs with the same hash prefix | never returns | refused after 32 tries, 0.03 s |
+
+### Deploy
+- First start after the upgrade: the entrypoint changes the owner of `./data` and `./webpreview` to uid 10001 (automatic, one time, needs no manual step; existing files stay readable). The compose file mounts the account directory at `/home/app/.config/webpreview` (was `/root/.config/webpreview`). Rolling back to 2.32.6 runs as root again and still reads the files.
+
 ## [2.32.6] - 2026-11-28
 
 ### Security

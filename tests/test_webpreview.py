@@ -42,7 +42,7 @@ class TestWebPreviewToggle(unittest.TestCase):
         # Reset DB state for chat_id=1 and chat_id=2
         database.set_webpreview_disabled(1, False)
         database.set_webpreview_disabled(2, False)
-        database.set_config("greeted_10", "1")
+        database.set_greeted(10)
         bot.dc_accid = 1
         bot._processed_msg_ids.clear()
 
@@ -64,8 +64,10 @@ class TestWebPreviewToggle(unittest.TestCase):
         database.set_webpreview_disabled(1, False)
         self.assertFalse(database.is_webpreview_disabled(1))
 
+    @patch("bot._who_changed", return_value="Alice")
+    @patch("bot._can_change_chat_settings", return_value=True)
     @patch("bot._send")
-    def test_webpreview_command_toggle(self, mock_send):
+    def test_webpreview_command_toggle(self, mock_send, _mock_can, _mock_who):
         mock_bot = MagicMock()
 
         # 1. Turn OFF
@@ -73,7 +75,7 @@ class TestWebPreviewToggle(unittest.TestCase):
         bot.webpreview_command(mock_bot, 1, event_off)
         self.assertTrue(database.is_webpreview_disabled(1))
         mock_send.assert_called_with(
-            mock_bot, 1, 1, "🔇 WebPreview has been disabled for this chat. I will no longer preview links automatically. You can still use `/preview`, `/archive`, or `/keep` on links manually."
+            mock_bot, 1, 1, "🔇 WebPreview has been disabled for this chat (by Alice). I will no longer preview links automatically. You can still use `/preview`, `/archive`, or `/keep` on links manually."
         )
 
         # 2. Turn ON
@@ -81,7 +83,7 @@ class TestWebPreviewToggle(unittest.TestCase):
         bot.webpreview_command(mock_bot, 1, event_on)
         self.assertFalse(database.is_webpreview_disabled(1))
         mock_send.assert_called_with(
-            mock_bot, 1, 1, "🔊 WebPreview has been enabled for this chat. Links will be parsed automatically."
+            mock_bot, 1, 1, "🔊 WebPreview has been enabled for this chat (by Alice). Links will be parsed automatically."
         )
 
         # 3. Status check when enabled
@@ -107,7 +109,7 @@ class TestWebPreviewToggle(unittest.TestCase):
         )
 
     @patch("bot._is_private_chat")
-    @patch("threading.Thread")
+    @patch("bot._start_job")
     @patch("bot._is_bot_blocked")
     @patch("bot._is_rate_limited")
     @patch("bot._is_yt_bot_in_chat")
@@ -126,7 +128,7 @@ class TestWebPreviewToggle(unittest.TestCase):
         event_a1 = MockEvent(chat_id=1, msg_id=101, text="Check this link https://google.com")
         bot.on_new_message(mock_bot, 1, event_a1)
         mock_thread.assert_called_once()
-        self.assertEqual(mock_thread.call_args[1]["target"], bot._do_group_link_preview)
+        self.assertEqual(mock_thread.call_args[0][0], bot._do_group_link_preview)
         mock_thread.reset_mock()
 
         # When WebPreview is disabled, thread should NOT start
@@ -143,7 +145,7 @@ class TestWebPreviewToggle(unittest.TestCase):
         event_b1 = MockEvent(chat_id=2, msg_id=103, text="Look: https://google.com")
         bot.on_new_message(mock_bot, 1, event_b1)
         mock_thread.assert_called_once()
-        self.assertEqual(mock_thread.call_args[1]["target"], bot._do_group_link_preview)
+        self.assertEqual(mock_thread.call_args[0][0], bot._do_group_link_preview)
         mock_thread.reset_mock()
 
         # When WebPreview is disabled

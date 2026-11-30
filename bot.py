@@ -13,6 +13,7 @@ import contextlib
 import urllib
 import urllib.request
 import urllib.parse
+import urllib.error
 import hashlib
 import ipaddress
 import socket
@@ -440,6 +441,19 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 urllib.request.install_opener(urllib.request.build_opener(
     SafeRedirectHandler, netsafe.SafeHTTPHandler, netsafe.SafeHTTPSHandler))
 
+def _proxy_opener(proxy_handler):
+    """Opener for requests that go through a configured proxy: redirect checks and wall-clock deadlines."""
+    return urllib.request.build_opener(proxy_handler, SafeRedirectHandler,
+                                       netsafe.DeadlineHTTPHandler, netsafe.DeadlineHTTPSHandler)
+
+
+def _check_proxied_target(url: str):
+    """The proxy resolves the name itself, so the connection cannot be pinned; at least refuse names
+    that resolve (here) to a private address, and fail closed on DNS errors."""
+    if _is_internal_or_invalid_url(url):
+        raise urllib.error.URLError(netsafe.BlockedAddressError(f"blocked destination {redact_url(url)}"))
+
+
 def _copy_req(req_or_url):
     """Create a fresh Request copy without any attached proxy tunneling state."""
     if isinstance(req_or_url, urllib.request.Request):
@@ -470,7 +484,7 @@ def _urlopen(req_or_url, timeout=None):
         if JINA_PROXY_URL:
             logger.info(f"Routing Jina request for {url} through Jina proxy: {redact_url(JINA_PROXY_URL)}")
             proxy_handler = urllib.request.ProxyHandler({'http': JINA_PROXY_URL, 'https': JINA_PROXY_URL})
-            opener = urllib.request.build_opener(proxy_handler, SafeRedirectHandler)
+            opener = _proxy_opener(proxy_handler)
             try:
                 return opener.open(req_or_url, timeout=timeout)
             except Exception as e:
@@ -500,9 +514,10 @@ def _urlopen(req_or_url, timeout=None):
                 is_ig = True
 
         if is_ig:
+            _check_proxied_target(url)
             logger.info(f"Routing Instagram request for {url} through Instagram proxy: {redact_url(INSTAGRAM_PROXY_URL)}")
             proxy_handler = urllib.request.ProxyHandler({'http': INSTAGRAM_PROXY_URL, 'https': INSTAGRAM_PROXY_URL})
-            opener = urllib.request.build_opener(proxy_handler, SafeRedirectHandler)
+            opener = _proxy_opener(proxy_handler)
             try:
                 return opener.open(req_or_url, timeout=timeout)
             except Exception as e:
@@ -514,9 +529,10 @@ def _urlopen(req_or_url, timeout=None):
     if any(domain == d or domain.endswith("." + d) for d in archive_domains):
         proxy = ARCHIVE_TODAY_PROXY_URL or PROXY_URL
         if proxy:
+            _check_proxied_target(url)
             logger.info(f"Routing archive request for {url} through proxy: {redact_url(proxy)}")
             proxy_handler = urllib.request.ProxyHandler({'http': proxy, 'https': proxy})
-            opener = urllib.request.build_opener(proxy_handler, SafeRedirectHandler)
+            opener = _proxy_opener(proxy_handler)
             try:
                 return opener.open(req_or_url, timeout=timeout)
             except Exception as e:
@@ -525,9 +541,10 @@ def _urlopen(req_or_url, timeout=None):
 
     # Standard requests matching PROXY_DOMAINS
     if _should_use_proxy(url):
+        _check_proxied_target(url)
         logger.info(f"Routing request for {url} through proxy: {redact_url(PROXY_URL)}")
         proxy_handler = urllib.request.ProxyHandler({'http': PROXY_URL, 'https': PROXY_URL})
-        opener = urllib.request.build_opener(proxy_handler, SafeRedirectHandler)
+        opener = _proxy_opener(proxy_handler)
         try:
             return opener.open(req_or_url, timeout=timeout)
         except Exception as e:
@@ -544,6 +561,7 @@ MAX_PROBE_BYTES = 512 * 1024            # OG / metadata probes (head of a page)
 FETCH_DEADLINE = 20.0                   # seconds for one page or one image, connect to last byte
 DOWNLOAD_DEADLINE = 180.0              # seconds for one /download file
 MAX_IMAGE_PIXELS = 40_000_000           # decoded size guard (decompression bombs)
+MAX_ANIMATION_PIXELS = 200_000_000      # width x height x frames of one animation
 MAX_ANIMATION_FRAMES = 60               # more frames than this: only the first frame is kept
 MAX_INLINE_IMAGES = 30                  # images fetched per generated document
 MAX_INLINE_IMAGE_TOTAL = 20 * 1024 * 1024
@@ -1837,7 +1855,8 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
 
     n_frames = getattr(img, "n_frames", 1)
     # Animations with too many frames would need n_frames * pixels of memory: keep the first frame only
-    is_animated = getattr(img, "is_animated", False) and 1 < n_frames <= MAX_ANIMATION_FRAMES
+    is_animated = (getattr(img, "is_animated", False) and 1 < n_frames <= MAX_ANIMATION_FRAMES
+                   and orig_width * orig_height * n_frames <= MAX_ANIMATION_PIXELS)
 
     if is_animated:
         frames = []
@@ -2172,7 +2191,8 @@ def _download_file(url: str, output_path: str) -> tuple[bool, str]:
     for ua in [STANDARD_USER_AGENT, NON_MOZILLA_USER_AGENT]:
         try:
             req = urllib.request.Request(url, headers={'User-Agent': ua})
-            response = _urlopen(req, timeout=15)
+            with netsafe.limits(header=30, total=DOWNLOAD_DEADLINE + 30):
+                response = _urlopen(req, timeout=15)
             break
         except Exception as e:
             logger.warning(f"Download attempt failed for {url} with UA: {e}")
@@ -2189,19 +2209,15 @@ def _download_file(url: str, output_path: str) -> tuple[bool, str]:
             except ValueError:
                 pass
                 
-        downloaded = 0
         download_deadline = _deadline(DOWNLOAD_DEADLINE)
-        with open(output_path, 'wb') as f:
-            while True:
-                chunk = response.read(64 * 1024)
-                if not chunk:
-                    break
-                downloaded += len(chunk)
-                if downloaded > max_size:
-                    return False, f"File size exceeds the 50 MB limit."
-                if time.monotonic() > download_deadline:
-                    return False, "The download took too long."
-                f.write(chunk)
+        try:
+            with open(output_path, 'wb') as f:
+                for chunk in netsafe.iter_chunks(response, max_size, download_deadline):
+                    f.write(chunk)
+        except netsafe.ResponseTooLarge:
+            return False, "File size exceeds the 50 MB limit."
+        except netsafe.DeadlineExceeded:
+            return False, "The download took too long."
                 
         return True, ""
     except Exception as e:
@@ -2984,9 +3000,15 @@ KEEP_HOURLY_LIMIT = _env_int("KEEP_HOURLY_LIMIT", 30, 1, 100000)        # archiv
 CACHE_MAX_BYTES = _env_int("CACHE_MAX_MB", 1024, 16, 1_000_000) * 1024 * 1024
 MIN_FREE_DISK_PERCENT = _env_int("MIN_FREE_DISK_PERCENT", 10, 0, 90)
 
-_job_slots = threading.BoundedSemaphore(WEB_JOB_SLOTS)
-_monolith_slots = threading.BoundedSemaphore(MONOLITH_SLOTS)
-_jobs_pending = 0
+HEAVY_JOB_SLOTS = _env_int("HEAVY_JOB_SLOTS", 3, 1, 32)         # /preview /webxdc /download /keep /tldr /ai at once
+# Three pools, so that one kind of slow work cannot starve the others: automatic link previews
+# and direct images ("auto"), commands ("heavy"), and one monolith run at a time ("archive").
+_pools = {
+    "auto": threading.BoundedSemaphore(WEB_JOB_SLOTS),
+    "heavy": threading.BoundedSemaphore(HEAVY_JOB_SLOTS),
+    "archive": threading.BoundedSemaphore(MONOLITH_SLOTS),
+}
+_pool_pending = {"auto": 0, "heavy": 0, "archive": 0}
 _jobs_lock = threading.Lock()
 _job_ctx = threading.local()
 _heavy_log: dict[str, collections.deque] = {}
@@ -3023,14 +3045,14 @@ def _hourly_budgets_ok(keys_limits, now: float | None = None) -> bool:
         return True
 
 
-def _start_job(target, args=(), user_id=None, chat_id=None, heavy: bool = False) -> bool:
+def _start_job(target, args=(), user_id=None, chat_id=None, heavy: bool = False, pool: str | None = None) -> bool:
     """Run target(*args) on a worker thread, within the global limits. False means refused.
 
-    At most WEB_JOB_SLOTS jobs run at once; running plus waiting jobs are capped at
-    JOB_QUEUE_LIMIT (a flood is refused, not queued without end); heavy jobs also count against
-    an hourly budget for all chats and for their chat.
+    Each pool runs a fixed number of jobs at once; running plus waiting jobs per pool are capped at
+    JOB_QUEUE_LIMIT (a flood is refused, not queued without end); `heavy` jobs also count against
+    an hourly budget for all chats and for their chat. Default pool: "heavy" for heavy jobs, else "auto".
     """
-    global _jobs_pending
+    pool = pool or ("heavy" if heavy else "auto")
     if heavy:
         budgets = [("heavy:*", HEAVY_HOURLY_GLOBAL)]
         if chat_id is not None:
@@ -3038,15 +3060,15 @@ def _start_job(target, args=(), user_id=None, chat_id=None, heavy: bool = False)
         if not _hourly_budgets_ok(budgets):
             return False
     with _jobs_lock:
-        if _jobs_pending >= JOB_QUEUE_LIMIT:
+        if _pool_pending[pool] >= JOB_QUEUE_LIMIT:
             return False
-        _jobs_pending += 1
+        _pool_pending[pool] += 1
+    slots = _pools[pool]
 
     def run():
-        global _jobs_pending
         try:
-            if not _job_slots.acquire(timeout=JOB_WAIT_SECONDS):
-                logger.warning("Job dropped: waited too long for a free slot")
+            if not slots.acquire(timeout=JOB_WAIT_SECONDS):
+                logger.warning(f"Job dropped: waited too long for a free {pool} slot")
                 return
             try:
                 _job_ctx.user_id = user_id
@@ -3055,17 +3077,17 @@ def _start_job(target, args=(), user_id=None, chat_id=None, heavy: bool = False)
                 logger.error(f"Job {getattr(target, '__name__', target)} failed: {e}")
             finally:
                 _job_ctx.user_id = None
-                _job_slots.release()
+                slots.release()
         finally:
             with _jobs_lock:
-                _jobs_pending -= 1
+                _pool_pending[pool] -= 1
 
     threading.Thread(target=run, daemon=True).start()
     return True
 
 
-def _start_job_or_react(bot, accid, msg_id, target, args=(), user_id=None, chat_id=None, heavy: bool = False) -> bool:
-    ok = _start_job(target, args, user_id=user_id, chat_id=chat_id, heavy=heavy)
+def _start_job_or_react(bot, accid, msg_id, target, args=(), user_id=None, chat_id=None, heavy: bool = False, pool: str | None = None) -> bool:
+    ok = _start_job(target, args, user_id=user_id, chat_id=chat_id, heavy=heavy, pool=pool)
     if not ok:
         logger.warning(f"Job {getattr(target, '__name__', target)} refused (queue full or hourly budget used)")
         if msg_id:
@@ -3681,12 +3703,40 @@ def _jina_budget_ok() -> bool:
     return True
 
 
+LOCAL_EXTRACT_MIN_CHARS = 200
+
+
+def _extract_locally(url: str) -> tuple[str | None, str | None]:
+    """Fetch the page ourselves (through PROXY_URL for proxied domains, with the usual address checks,
+    byte caps and deadlines) and extract title and text with readability. (None, None) if that fails or
+    the text is too short (JS-rendered page)."""
+    try:
+        html_str, _err = _download_page_html(url)
+        if not html_str:
+            return None, None
+        doc = Document(html_str)
+        title = (doc.short_title() or doc.title() or "").strip()
+        text = BeautifulSoup(doc.summary(), BS_PARSER).get_text(separator="\n", strip=True)
+        if len(text) < LOCAL_EXTRACT_MIN_CHARS:
+            return None, None
+        return title or None, text
+    except Exception as e:
+        logger.warning(f"Local extraction failed for {redact_url(url)}: {e}")
+        return None, None
+
+
 def _fetch_from_jina(url: str, return_html: bool = False) -> tuple[str | None, str | None, str | None, str | None]:
     """
     Queries Jina AI Reader to fetch the page metadata and content.
     Returns (title, image_url, content_str, warning).
     If return_html is True, content_str is the raw HTML and other values are None.
     """
+    proxied = _should_use_proxy(url)
+    if proxied and not JINA_CRAWL_PROXY_URL:
+        # The page needs the RU proxy and Jina has no proxy of its own to use: do not ask Jina (it would
+        # fetch from its own address, usually blocked, and spend budget) and never hand PROXY_URL over.
+        logger.info(f"Not calling Jina for proxied domain {redact_url(url)}: JINA_CRAWL_PROXY_URL is not set")
+        return None, None, None, None
     if not _jina_budget_ok():
         logger.warning(f"Jina budget used up, not fetching {url}")
         return None, None, None, None
@@ -4485,7 +4535,18 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
     # If standard fetch was blocked/failed OR we got a fallback title OR we have no preview image, try Jina
     warning = None
     # (a missing preview image alone does not call Jina: it is paid per token)
-    if is_fallback_title or hard_failure_code is not None:
+    local_done = False
+    jina_markdown = None
+    if (is_fallback_title or hard_failure_code is not None) and _should_use_proxy(url):
+        # Proxied domain: extract locally first, so no Jina call is made and no proxy credentials go anywhere
+        local_title, local_text = _extract_locally(url)
+        if local_text:
+            local_done = True
+            if local_title and (is_fallback_title or hard_failure_code is not None):
+                title = local_title
+            jina_markdown = local_text
+            hard_failure_code = None
+    if not local_done and (is_fallback_title or hard_failure_code is not None):
         logger.info(f"Standard OG parse didn't get a title for {url}. Trying Jina.ai fallback...")
         jina_title, jina_image, jina_markdown, jina_warning = _fetch_from_jina(url)
         if jina_title and jina_title.strip():
@@ -5213,16 +5274,8 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
             return
         title = res
     else:
-        # Monolith compilation: one at a time (MONOLITH_SLOTS), each behind the filtering proxy
-        if not _monolith_slots.acquire(timeout=120):
-            _react(bot, accid, req_msg_id, "⏱")
-            _send(bot, accid, chat_id, "⏱ The archive service is busy. Please try again in a minute.")
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            return
-        try:
-            code, err = _run_monolith_job(url, output_path)
-        finally:
-            _monolith_slots.release()
+        # Monolith compilation: the "archive" pool runs one job at a time, each behind the filtering proxy
+        code, err = _run_monolith_job(url, output_path)
         
         if code != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
             logger.error(f"Monolith failed with code {code} for URL {url}. Error: {err}")
@@ -5345,7 +5398,8 @@ def _handle_preview_command(bot, accid, event, mode: str):
     # Run in the background, within the global limits
     _start_job_or_react(bot, accid, msg.id, _do_preview,
                         (bot, accid, msg.chat_id, msg.id, msg.from_id, url, mode),
-                        user_id=msg.from_id, chat_id=msg.chat_id, heavy=True)
+                        user_id=msg.from_id, chat_id=msg.chat_id, heavy=True,
+                        pool="archive" if mode == "archive" else "heavy")
 
 
 def _save_to_karakeep(url: str) -> tuple[bool, str]:
@@ -6243,12 +6297,9 @@ def _handle_tldr_command(bot, accid, event):
     try:
         audio_bytes, audio_mime = _extract_audio_from_msg_or_quote(bot, accid, msg)
         if audio_bytes:
-            t = threading.Thread(
-                target=_do_tldr_audio,
-                args=(bot, accid, msg.chat_id, msg.id, msg.from_id, audio_bytes, audio_mime or "audio/ogg", payload or None),
-                daemon=True
-            )
-            t.start()
+            _start_job_or_react(bot, accid, msg.id, _do_tldr_audio,
+                                (bot, accid, msg.chat_id, msg.id, msg.from_id, audio_bytes, audio_mime or "audio/ogg", payload or None),
+                                user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
             return
     except MediaTooLargeError:
         _react(bot, accid, msg.id, "❌")
@@ -6274,12 +6325,9 @@ def _handle_tldr_command(bot, accid, event):
             _send(bot, accid, msg.chat_id, "❌ Message is too short to summarize (minimum 50 characters).")
             return
 
-        t = threading.Thread(
-            target=_do_tldr_text,
-            args=(bot, accid, msg.chat_id, msg.id, msg.from_id, clean_text),
-            daemon=True
-        )
-        t.start()
+        _start_job_or_react(bot, accid, msg.id, _do_tldr_text,
+                            (bot, accid, msg.chat_id, msg.id, msg.from_id, clean_text),
+                            user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
         return
 
     _send(bot, accid, msg.chat_id,
@@ -6419,7 +6467,7 @@ def _handle_ai_command(bot, accid, event):
     url = _extract_url_from_msg_or_payload(payload, msg)
 
     if url:
-        if _is_internal_or_invalid_url(url):
+        if _is_internal_or_invalid_url(url, resolve=False):
             logger.info(f"Local or invalid URL check hit for /ai: {url} in chat {msg.chat_id}")
             _react(bot, accid, msg.id, "❌")
             _send(bot, accid, msg.chat_id, "❌ Failed to process URL.\nReason: Local, internal, or invalid host/IP address.")
@@ -6488,7 +6536,7 @@ def _handle_ai_command(bot, accid, event):
                     image_mime=media_mime if ('media_mime' in locals() and locals().get('media_type') == "image") else "image/jpeg",
                 )
 
-        threading.Thread(target=_do_ai_with_url, daemon=True).start()
+        _start_job(_do_ai_with_url, user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
         return
 
     # No URL: run background thread for prompt / quote / media processing
@@ -6540,7 +6588,7 @@ def _handle_ai_command(bot, accid, event):
             image_mime=media_mime if media_type == "image" else "image/jpeg",
         )
 
-    threading.Thread(target=_do_ai_async, daemon=True).start()
+    _start_job(_do_ai_async, user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
 
 def _do_google_query(bot, accid, chat_id, req_msg_id, from_id, query: str):
     """Processes a /google query in a background thread."""
@@ -6616,7 +6664,7 @@ def _handle_google_command(bot, accid, event):
               "• Reply `/google` to any message to look it up.")
         return
 
-    threading.Thread(target=_do_google_query, args=(bot, accid, msg.chat_id, msg.id, msg.from_id, query), daemon=True).start()
+    _start_job(_do_google_query, (bot, accid, msg.chat_id, msg.id, msg.from_id, query), user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
 
 # Who may change per-chat settings (/webpreview on|off, /lang <code>): in a 1:1 chat the user,
 # in a group the bot administrator (Delta Chat groups have no admin role; members are equal).
@@ -7588,7 +7636,8 @@ def _handle_reaction(bot, accid, chat_id: int, msg_id: int, contact_id: int, act
             mode = "webxdc" if action == "webxdc" else "readability"
             worker, args = _do_preview, (bot, accid, chat_id, msg_id, contact_id, url, mode)
     _start_job_or_react(bot, accid, msg_id, worker, args, user_id=contact_id, chat_id=chat_id,
-                        heavy=worker in (_do_preview, _do_reaction_archive))
+                        heavy=worker in (_do_preview, _do_reaction_archive),
+                        pool="heavy")
 
 
 @dc_cli.on(RawEvent(EventType.CHAT_MODIFIED))
@@ -7682,7 +7731,8 @@ def on_new_message(bot, accid, event):
                 mode = "readability"
             _start_job_or_react(bot, accid, msg.id, _do_preview,
                                 (bot, accid, msg.chat_id, msg.id, msg.from_id, url, mode),
-                                user_id=msg.from_id, chat_id=msg.chat_id, heavy=True)
+                                user_id=msg.from_id, chat_id=msg.chat_id, heavy=True,
+                                pool="archive" if mode == "archive" else "heavy")
         return
 
     # Automatic welcoming & auto-parsing of links in chats/groups

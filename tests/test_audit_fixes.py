@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from unittest.mock import MagicMock, patch
 
 _TEST_DB = tempfile.NamedTemporaryFile(suffix=".db", delete=False).name
@@ -206,7 +207,7 @@ class Limits(Setup):
     def test_job_queue_is_bounded(self):
         gate = threading.Event()
         started = []
-        with patch.object(bot, "JOB_QUEUE_LIMIT", 5), patch.object(bot, "_jobs_pending", 0):
+        with patch.object(bot, "JOB_QUEUE_LIMIT", 5), patch.object(bot, "_pool_pending", {"auto": 0, "heavy": 0, "archive": 0}):
             results = [bot._start_job(lambda: (started.append(1), gate.wait(5))) for _ in range(20)]
             gate.set()
         self.assertEqual(results.count(True), 5)
@@ -225,8 +226,8 @@ class Limits(Setup):
             with lock:
                 running[0] -= 1
             done.release()
-        with patch.object(bot, "_job_slots", threading.BoundedSemaphore(2)), patch.object(bot, "JOB_QUEUE_LIMIT", 50), \
-                patch.object(bot, "_jobs_pending", 0):
+        with patch.object(bot, "_pools", {"auto": threading.BoundedSemaphore(2), "heavy": threading.BoundedSemaphore(2), "archive": threading.BoundedSemaphore(1)}), patch.object(bot, "JOB_QUEUE_LIMIT", 50), \
+                patch.object(bot, "_pool_pending", {"auto": 0, "heavy": 0, "archive": 0}):
             for _ in range(10):
                 self.assertTrue(bot._start_job(work))
             for _ in range(10):
@@ -235,7 +236,7 @@ class Limits(Setup):
 
     def test_hourly_budget_per_chat_and_global(self):
         with patch.object(bot, "_heavy_log", {}), patch.object(bot, "HEAVY_HOURLY_CHAT", 3), patch.object(bot, "HEAVY_HOURLY_GLOBAL", 5), \
-                patch.object(bot, "_jobs_pending", 0):
+                patch.object(bot, "_pool_pending", {"auto": 0, "heavy": 0, "archive": 0}):
             res = [bot._start_job(lambda: None, chat_id=1, heavy=True) for _ in range(5)]
             self.assertEqual(res, [True, True, True, False, False])  # chat budget
             res2 = [bot._start_job(lambda: None, chat_id=2, heavy=True) for _ in range(5)]
@@ -352,13 +353,16 @@ class JinaBudget(Setup):
     def test_proxy_url_is_never_sent_to_jina(self):
         resp = MagicMock()
         resp.read.return_value = b"Title: T\nMarkdown Content: c"
-        with patch.object(bot, "PROXY_URL", "http://user:secret@proxy.invalid:8080"), patch.object(bot, "PROXY_DOMAINS", [".ru"]), \
-                patch.object(bot, "_urlopen") as uo, patch.object(bot, "_check_jina_balance"):
-            uo.return_value.__enter__.return_value = resp
-            bot._fetch_from_jina("https://news.example.ru/a")
-        req = uo.call_args[0][0]
-        self.assertNotIn("secret", " ".join(str(v) for _, v in req.header_items()))
-        self.assertIsNone(req.get_header("X-proxy-url"))
+        for crawl, expect_call in (("", False), ("http://crawl:pw@203.0.113.9:3128", True)):
+            with patch.object(bot, "PROXY_URL", "http://user:secret@proxy.invalid:8080"), patch.object(bot, "PROXY_DOMAINS", [".ru"]), \
+                    patch.object(bot, "JINA_CRAWL_PROXY_URL", crawl), patch.object(bot, "_urlopen") as uo, patch.object(bot, "_check_jina_balance"):
+                uo.return_value.__enter__.return_value = resp
+                bot._fetch_from_jina("https://news.example.ru/a")
+            self.assertEqual(uo.called, expect_call)
+            if expect_call:
+                req = uo.call_args[0][0]
+                self.assertNotIn("secret", " ".join(str(v) for _, v in req.header_items()))
+                self.assertEqual(req.get_header("X-proxy-url"), crawl)
 
     def test_missing_image_alone_does_not_call_jina(self):
         html = b"<html><head><title>A real article title</title></head><body>x</body></html>"
@@ -370,6 +374,134 @@ class JinaBudget(Setup):
             title, image, *_ = bot._get_og_preview_data("https://blog.example.org/post")
         self.assertEqual(title, "A real article title")
         jina.assert_not_called()
+
+
+class ProxiedDomainExtraction(Setup):
+    """Owner decision for #7: local extraction first for proxied domains, Jina only as fallback."""
+    HTML_FALLBACK = b"<html><head></head><body><p>x</p></body></html>"  # no usable title -> fallback title
+
+    def _run(self, local, crawl_proxy, url="https://news.example.ru/a"):
+        with patch.object(bot, "PROXY_URL", "http://user:secret@proxy.invalid:3128"), patch.object(bot, "PROXY_DOMAINS", [".ru"]), \
+                patch.object(bot, "JINA_CRAWL_PROXY_URL", crawl_proxy), \
+                patch.object(bot, "_extract_locally", return_value=local) as loc, \
+                patch.object(bot, "_urlopen") as uo, patch.object(bot, "_check_jina_balance"):
+            resp = MagicMock()
+            resp.headers = {"Content-Type": "text/html"}
+            resp.read.return_value = self.HTML_FALLBACK
+            uo.return_value.__enter__.return_value = resp
+            with patch.object(bot, "_fetch_from_jina", wraps=bot._fetch_from_jina) as jina:
+                result = bot._get_og_preview_data(url)
+        return result, loc, jina, uo
+
+    def test_local_extraction_succeeds_no_jina_call(self):
+        result, loc, jina, _ = self._run(("Local Title", "t" * 300), "http://203.0.113.9:3128")
+        self.assertEqual(result[0], "Local Title")
+        self.assertEqual(result[4], "t" * 300)
+        jina.assert_not_called()
+
+    def test_local_failure_falls_back_to_jina_with_crawl_proxy_only(self):
+        with patch.object(bot, "_jina_budget_ok", return_value=True):
+            result, loc, jina, uo = self._run((None, None), "http://203.0.113.9:3128")
+        jina.assert_called_once()
+        jina_reqs = [c[0][0] for c in uo.call_args_list if "r.jina.ai" in c[0][0].full_url]
+        self.assertTrue(jina_reqs)
+        for r in jina_reqs:
+            self.assertEqual(r.get_header("X-proxy-url"), "http://203.0.113.9:3128")
+            self.assertNotIn("secret", " ".join(v for _, v in r.header_items()))
+
+    def test_local_failure_without_crawl_proxy_skips_jina(self):
+        result, loc, jina, uo = self._run((None, None), "")
+        self.assertFalse([c for c in uo.call_args_list if "r.jina.ai" in str(c[0][0].full_url)])
+
+    def test_non_proxied_domain_goes_straight_to_jina(self):
+        with patch.object(bot, "_jina_budget_ok", return_value=True):
+            result, loc, jina, uo = self._run(("x", "y" * 300), "", url="https://news.example.org/a")
+        loc.assert_not_called()
+        jina.assert_called_once()
+
+    def test_extract_locally_uses_the_guarded_fetch_and_requires_enough_text(self):
+        body = "<html><head><title>Real Title</title></head><body><article>" + "<p>Enough readable words here to be kept by the scorer. </p>" * 20 + "</article></body></html>"
+        with patch.object(bot, "_download_page_html", return_value=(body, None)) as dl:
+            title, text = bot._extract_locally("https://news.example.ru/a")
+        dl.assert_called_once()
+        self.assertTrue(text and len(text) >= bot.LOCAL_EXTRACT_MIN_CHARS)
+        with patch.object(bot, "_download_page_html", return_value=("<html><body><p>tiny</p></body></html>", None)):
+            self.assertEqual(bot._extract_locally("https://news.example.ru/a"), (None, None))
+        with patch.object(bot, "_download_page_html", return_value=(None, "HTTP 403")):
+            self.assertEqual(bot._extract_locally("https://news.example.ru/a"), (None, None))
+
+    def test_proxied_fetch_target_is_checked(self):
+        import urllib.error
+        with patch.object(bot, "PROXY_URL", "http://p.invalid:1"), patch.object(bot, "PROXY_DOMAINS", [".ru"]), \
+                patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.7", 80))]):
+            with self.assertRaises(urllib.error.URLError):
+                bot._urlopen(urllib.request.Request("https://rebind.example.ru/"), timeout=3)
+
+
+# ── review: pools, download, ranges ──
+class ReviewFixes(Setup):
+    def test_pools_are_separate(self):
+        gate = threading.Event()
+        with patch.object(bot, "_pools", {"auto": threading.BoundedSemaphore(1), "heavy": threading.BoundedSemaphore(1), "archive": threading.BoundedSemaphore(1)}), \
+                patch.object(bot, "_pool_pending", {"auto": 0, "heavy": 0, "archive": 0}):
+            done = threading.Event()
+            bot._start_job(lambda: gate.wait(5), pool="heavy")
+            bot._start_job(done.set, pool="auto")  # not blocked by the busy heavy pool
+            self.assertTrue(done.wait(3))
+            gate.set()
+
+    def test_archive_jobs_do_not_hold_other_pools(self):
+        with patch.object(bot, "_pools", {"auto": threading.BoundedSemaphore(1), "heavy": threading.BoundedSemaphore(1), "archive": threading.BoundedSemaphore(1)}), \
+                patch.object(bot, "_pool_pending", {"auto": 0, "heavy": 0, "archive": 0}):
+            gate = threading.Event(); done = threading.Event()
+            bot._start_job(lambda: gate.wait(5), pool="archive")
+            bot._start_job(lambda: None, pool="archive")  # waits for the archive slot only
+            bot._start_job(done.set, pool="heavy")
+            self.assertTrue(done.wait(3))
+            gate.set()
+
+    def test_download_file_stops_at_deadline_for_a_trickling_server(self):
+        class Slow:
+            headers = {}
+            def read1(self, n): time.sleep(0.2); return b"x"
+            def read(self, n=-1): time.sleep(0.2); return b"x"
+            def close(self): pass
+        with tempfile.TemporaryDirectory() as d, patch.object(bot, "_urlopen", return_value=Slow()), patch.object(bot, "DOWNLOAD_DEADLINE", 0.8):
+            t0 = time.monotonic()
+            ok, err = bot._download_file("https://files.example.org/a.bin", os.path.join(d, "a"))
+        self.assertFalse(ok)
+        self.assertLess(time.monotonic() - t0, 3)
+
+    def test_ipv4_compatible_ipv6_is_blocked(self):
+        for ip in ("::7f00:1", "::a9fe:a9fe", "::ac11:1", "::ffff:0:7f00:1"):
+            self.assertTrue(netsafe.ip_is_blocked(ip), ip)
+
+    def test_animation_pixel_budget(self):
+        frames = [Image.new("RGB", (64, 64), (i * 20, 0, 0)) for i in range(5)]
+        buf = io.BytesIO()
+        frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:], duration=50)
+        with patch.object(bot, "MAX_ANIMATION_PIXELS", 64 * 64 * 4):
+            _, _, animated = bot._save_image_as_webp(bot._open_image(buf.getvalue()), io.BytesIO(), max_dim=800, quality=70)
+        self.assertFalse(animated)
+
+    def test_url_hash_in_use_is_refreshed_not_pruned(self):
+        k = database.get_or_create_url_hash("https://old.example.org/known")
+        conn = sqlite3.connect(database.DB_PATH)
+        conn.execute("UPDATE url_hashes SET created_at = ? WHERE url_key = ?", (int(time.time()) - 40 * 86400, k))
+        conn.commit(); conn.close()
+        self.assertEqual(database.get_or_create_url_hash("https://old.example.org/known"), k)  # seen again: refreshed
+        database.cleanup_old_records(30)
+        self.assertIsNotNone(database.get_url_by_hash(k))
+
+    def test_ai_command_does_no_dns_on_the_event_thread(self):
+        b = FakeBot()
+        ev = Event(Msg("/ai what https://news.example.org/a", from_id=9), payload="what is this https://news.example.org/a")
+        with patch("socket.getaddrinfo", side_effect=AssertionError("DNS on the event thread")), patch.object(bot, "_start_job"), \
+                patch.object(bot, "_send"), patch.object(bot, "_react"), patch.object(bot, "_is_bot_blocked", return_value=False):
+            try:
+                bot._handle_ai_command(b, 1, ev)
+            except AttributeError:
+                pass
 
 
 # ── #8: admin check ──

@@ -100,12 +100,13 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `ARCHIVE_TODAY_PROXY_URL` | Optional dedicated proxy URL (e.g. `socks5://127.0.0.1:9050` or `http://proxy:8080`) to route Archive.today & Ghostarchive requests through to bypass Cloudflare/datacenter 429/403 blocks (falls back to `PROXY_URL` if set). | *(Empty)* |
 | `WAYBACK_ACCESS_KEY` | Optional Internet Archive S3 Access Key for authenticated [SPN2 API](https://archive.org/account/s3.php) saves (bypasses anonymous 403 blocks & raises rate limits). | *(Empty)* |
 | `WAYBACK_SECRET_KEY` | Optional Internet Archive S3 Secret Key for authenticated [SPN2 API](https://archive.org/account/s3.php) saves. | *(Empty)* |
-| `JINA_CRAWL_PROXY_URL` | Optional proxy that Jina's own crawler should use for domains in `PROXY_DOMAINS` (sent to Jina as `X-Proxy-Url`). Only set a proxy you are happy to share with Jina; `PROXY_URL` is never sent. | *(Empty)* |
+| `JINA_CRAWL_PROXY_URL` | Dedicated proxy account for Jina's own crawler (sent as `X-Proxy-Url`), used only for domains in `PROXY_DOMAINS` and only when the bot's own fetch through `PROXY_URL` plus local readability extraction found no usable text. Use a separate account: Jina sees it. `PROXY_URL` is never sent. Unset: Jina is not called for those domains at all. | *(Empty)* |
+| `HEAVY_JOB_SLOTS` | `/preview`, `/webxdc`, `/download`, `/keep`, `/tldr`, `/ai`, `/google` jobs at the same time. | `3` |
 | `JINA_DAILY_LIMIT` | Jina Reader calls per 24 h for all users together (`0` = no limit). | `400` |
 | `JINA_USER_DAILY_LIMIT` | Jina Reader calls per 24 h for one user (`0` = no limit). | `40` |
-| `WEB_JOB_SLOTS` | Preview, download, archive and summary jobs that run at the same time. | `4` |
+| `WEB_JOB_SLOTS` | Automatic link previews and direct image links that run at the same time. | `4` |
 | `MONOLITH_SLOTS` | `/archive` and `/previewjs` runs (monolith processes) at the same time. | `1` |
-| `JOB_QUEUE_LIMIT` | Running plus waiting jobs; further requests get a ⏱ reaction instead of piling up. | `24` |
+| `JOB_QUEUE_LIMIT` | Running plus waiting jobs per pool (auto, heavy, archive); further requests get a ⏱ reaction instead of piling up. | `24` |
 | `HEAVY_HOURLY_GLOBAL` | `/preview`, `/archive`, `/webxdc`, `/download` and `/keep` jobs per hour, all chats together. | `200` |
 | `HEAVY_HOURLY_CHAT` | The same, per chat. | `40` |
 | `KEEP_HOURLY_LIMIT` | Submissions to archive.org / archive.today per hour for non-admins (`/keep`, 🏛️). | `30` |
@@ -124,7 +125,9 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 The bot fetches addresses chosen by chat members, so the fetching code is built to stay on the public internet and to stay small:
 
 - **Destinations:** private, loopback, link-local, CGNAT (`100.64.0.0/10`), Docker and all other non-global addresses, in IPv4, IPv6 and mapped forms, are refused. A name is resolved once, every address is checked, and the connection goes to the checked address (DNS rebinding cannot swap it); a DNS error blocks the request. `/archive` and `/previewjs` run `monolith` behind a local filtering proxy that applies the same rules to every page asset and redirect, with a minimal environment (no API keys, no proxy credentials).
-- **Sizes and time:** pages are read up to 2 MB, images up to 10 MB and 40 megapixels (animations over 60 frames keep their first frame), API answers up to 4 MB, `/download` up to 50 MB; every fetch also has a total deadline.
+- **Time:** every socket has a wall-clock limit (20 s until the headers are in, 90 s in total; `/download` more), enforced by a reaper thread, so a server that sends one byte at a time cannot hold a worker.
+- **Proxied domains (`PROXY_DOMAINS`):** the bot fetches the page itself through `PROXY_URL` and extracts text locally with readability; Jina is only a fallback, through the separate `JINA_CRAWL_PROXY_URL`. The proxy resolves names itself, so for these domains the bot checks the name before the request and `/archive` sends the validated address to the proxy.
+- **Sizes:** pages are read up to 2 MB, images up to 10 MB and 40 megapixels (animations over 60 frames keep their first frame), API answers up to 4 MB, `/download` up to 50 MB; every fetch also has a total deadline.
 - **Work:** the limits in the table above cap concurrent jobs, hourly heavy jobs, archive submissions, Jina calls and the disk the cache may use. A page can make the bot fetch at most 30 images.
 - **Admin:** once an admin fingerprint is stored, only that key is admin; the address counts only until a fingerprint is stored.
 - **Container:** runs as the unprivileged user `app` (uid 10001) with a read-only root file system, all capabilities dropped, `no-new-privileges`, and a pinned SHA-256 for the monolith binary. The entrypoint starts as root only to `chown` `./data` and `./webpreview` to uid 10001 on the first start after an upgrade (a one-time change of the owner of those host directories), then drops privileges.
@@ -174,7 +177,7 @@ Admin functions can be performed directly through chat commands, or managed via 
 ### Set Administrator
 
 ```bash
-docker compose exec webpreview_bot python set_admin.py
+docker compose exec -u app webpreview_bot python set_admin.py
 ```
 
 ### Transport (Mail Relay) CLI Initialization

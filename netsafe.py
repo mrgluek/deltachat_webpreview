@@ -24,7 +24,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+import weakref
 
 logger = logging.getLogger("webpreview_bot")
 
@@ -47,7 +47,7 @@ _BLOCKED_NETS = [ipaddress.ip_network(n) for n in (
     "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16",
     "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
     # IPv6
-    "::/128", "::1/128", "64:ff9b:1::/48", "100::/64", "2001::/23", "2001:db8::/32",
+    "::/96", "::ffff:0:0:0/96", "::1/128", "64:ff9b:1::/48", "100::/64", "2001::/23", "2001:db8::/32",
     "2002::/16", "3fff::/20", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
 )]
 
@@ -119,16 +119,40 @@ def static_host_blocked(host: str | None, block_example: bool = True) -> bool:
 
 # DNS ---------------------------------------------------------------------------------------
 
-_dns_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dns")
 DNS_TIMEOUT = 5.0
 _DNS_CACHE_TTL = 60.0
+_DNS_NEG_TTL = 30.0
 _dns_cache: dict[tuple[str, int], tuple[float, list]] = {}
+_dns_neg: dict[tuple[str, int], float] = {}
 _dns_cache_lock = threading.Lock()
+_dns_slots = threading.BoundedSemaphore(32)  # lookups in flight (a stuck lookup keeps its slot until it ends)
 dns_lookups = 0  # counter used by the load tests
 
 
 def _getaddrinfo(host, port):
     return socket.getaddrinfo(host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM)
+
+
+def _lookup_with_timeout(host, port, timeout):
+    if not _dns_slots.acquire(blocking=False):
+        raise BlockedAddressError("DNS busy")
+    box = {}
+    done = threading.Event()
+
+    def run():
+        try:
+            box["r"] = _getaddrinfo(host, port)
+        except BaseException as e:  # noqa: BLE001
+            box["e"] = e
+        finally:
+            _dns_slots.release()
+            done.set()
+    threading.Thread(target=run, name="dns", daemon=True).start()
+    if not done.wait(timeout):
+        raise BlockedAddressError(f"DNS timeout for {host}")
+    if "e" in box:
+        raise BlockedAddressError(f"DNS error for {host}: {box['e']}")
+    return box["r"]
 
 
 def resolve_public(host: str, port: int, timeout: float = DNS_TIMEOUT) -> list[tuple]:
@@ -148,7 +172,7 @@ def resolve_public(host: str, port: int, timeout: float = DNS_TIMEOUT) -> list[t
         if not exempt and ip_is_blocked(literal):
             raise BlockedAddressError(f"blocked address {literal}")
         return [(socket.AF_INET6 if literal.version == 6 else socket.AF_INET, str(literal))]
-    if static_host_blocked(host):
+    if static_host_blocked(host, block_example=False):  # example.* is only a heuristic of the early URL check
         raise BlockedAddressError(f"blocked host {host}")
     try:
         ascii_host = host.encode("idna").decode("ascii")
@@ -160,14 +184,17 @@ def resolve_public(host: str, port: int, timeout: float = DNS_TIMEOUT) -> list[t
         hit = _dns_cache.get(key)
         if hit and now - hit[0] < _DNS_CACHE_TTL:
             return list(hit[1])
+        if now - _dns_neg.get(key, -1e9) < _DNS_NEG_TTL:
+            raise BlockedAddressError(f"DNS failed recently for {ascii_host}")
     dns_lookups += 1
-    fut = _dns_pool.submit(_getaddrinfo, ascii_host, port)
     try:
-        infos = fut.result(timeout=timeout)
-    except FutureTimeout:
-        raise BlockedAddressError(f"DNS timeout for {ascii_host}")
-    except OSError as e:
-        raise BlockedAddressError(f"DNS error for {ascii_host}: {e}")
+        infos = _lookup_with_timeout(ascii_host, port, timeout)
+    except BlockedAddressError:
+        with _dns_cache_lock:
+            if len(_dns_neg) > 512:
+                _dns_neg.clear()
+            _dns_neg[key] = now
+        raise
     out = []
     for family, _t, _p, _c, sockaddr in infos:
         ip = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
@@ -186,6 +213,7 @@ def resolve_public(host: str, port: int, timeout: float = DNS_TIMEOUT) -> list[t
 def clear_dns_cache():
     with _dns_cache_lock:
         _dns_cache.clear()
+        _dns_neg.clear()
 
 
 def connect_validated(host: str, port: int, timeout=None, source_address=None) -> socket.socket:
@@ -215,16 +243,141 @@ def safe_create_connection(address, timeout=None, source_address=None):
     return connect_validated(host, port, timeout, source_address)
 
 
-class SafeHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, *a, **kw):
-        super().__init__(*a, **kw)
-        self._create_connection = safe_create_connection
+# Wall-clock limits on sockets ----------------------------------------------------------------
+# urllib's timeout is per socket read, so a server that sends one byte at a time can hold a
+# request in connect, TLS or the header phase forever. Every socket opened here is registered with
+# a deadline and a reaper thread shuts it down when the deadline passes.
+HEADER_DEADLINE = 20.0   # seconds from connect start until the response headers are complete
+TOTAL_DEADLINE = 90.0    # seconds from connect start until the socket is closed, whatever happens
+_limits = threading.local()
+_registry: dict[int, tuple] = {}
+_registry_lock = threading.Lock()
+_reaper_started = False
+reaped = 0  # counter used by the tests
 
 
-class SafeHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, *a, **kw):
-        super().__init__(*a, **kw)
-        self._create_connection = safe_create_connection
+class limits:
+    """with netsafe.limits(header=10, total=200): ... sets the deadlines for sockets opened by this thread."""
+    def __init__(self, header=None, total=None):
+        self.header, self.total = header, total
+
+    def __enter__(self):
+        self._old = (getattr(_limits, "header", None), getattr(_limits, "total", None))
+        _limits.header, _limits.total = self.header, self.total
+
+    def __exit__(self, *exc):
+        _limits.header, _limits.total = self._old
+
+
+def _register(sock, deadline):
+    global _reaper_started
+    with _registry_lock:
+        _registry[id(sock)] = (weakref.ref(sock), deadline)
+        if not _reaper_started:
+            _reaper_started = True
+            threading.Thread(target=_reaper, name="socket-reaper", daemon=True).start()
+
+
+def _unregister(sock):
+    with _registry_lock:
+        _registry.pop(id(sock), None)
+
+
+def _reaper():
+    global reaped
+    while True:
+        time.sleep(0.5)
+        now = time.monotonic()
+        victims = []
+        with _registry_lock:
+            for key, (ref, deadline) in list(_registry.items()):
+                sock = ref()
+                if sock is None:
+                    del _registry[key]
+                elif deadline <= now:
+                    del _registry[key]
+                    victims.append(sock)
+        for sock in victims:
+            reaped += 1
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def _deadlines():
+    start = time.monotonic()
+    header = getattr(_limits, "header", None) or HEADER_DEADLINE
+    total = getattr(_limits, "total", None) or TOTAL_DEADLINE
+    return start, start + header, start + max(total, header)
+
+
+def deadline_create_connection(address, timeout=None, source_address=None):
+    """socket.create_connection that also registers the wall-clock deadlines (no address check:
+    used for the configured upstream proxies)."""
+    kw = {} if timeout is None else {"timeout": timeout}
+    sock = socket.create_connection(address, source_address=source_address, **kw)
+    _register(sock, _deadlines()[1])
+    return sock
+
+
+def _make_connection_classes(create):
+    class Conn(http.client.HTTPConnection):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._create_connection = create
+            self._total_deadline = None
+
+        def connect(self):
+            start, header_dl, total_dl = _deadlines()
+            self._total_deadline = total_dl
+            super().connect()
+            if self.sock is not None:
+                _register(self.sock, header_dl)
+
+        def getresponse(self):
+            resp = super().getresponse()
+            if self.sock is not None and self._total_deadline is not None:
+                _register(self.sock, self._total_deadline)  # headers are in: the body gets the total limit
+            return resp
+
+        def close(self):
+            if self.sock is not None:
+                _unregister(self.sock)
+            super().close()
+
+    class SConn(http.client.HTTPSConnection):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._create_connection = create
+            self._total_deadline = None
+
+        def connect(self):
+            start, header_dl, total_dl = _deadlines()
+            self._total_deadline = total_dl
+            http.client.HTTPConnection.connect(self)  # TCP (validated) and, for proxies, CONNECT
+            raw = self.sock
+            server_hostname = self._tunnel_host or self.host
+            # Handshake after registering the wrapped socket, so a stalled handshake is covered too
+            self.sock = self._context.wrap_socket(raw, server_hostname=server_hostname, do_handshake_on_connect=False)
+            _register(self.sock, header_dl)
+            self.sock.do_handshake()
+
+        def getresponse(self):
+            resp = http.client.HTTPSConnection.getresponse(self)
+            if self.sock is not None and self._total_deadline is not None:
+                _register(self.sock, self._total_deadline)
+            return resp
+
+        def close(self):
+            if self.sock is not None:
+                _unregister(self.sock)
+            super().close()
+    return Conn, SConn
+
+
+SafeHTTPConnection, SafeHTTPSConnection = _make_connection_classes(safe_create_connection)
+DeadlineHTTPConnection, DeadlineHTTPSConnection = _make_connection_classes(deadline_create_connection)
 
 
 class SafeHTTPHandler(urllib.request.HTTPHandler):
@@ -235,6 +388,17 @@ class SafeHTTPHandler(urllib.request.HTTPHandler):
 class SafeHTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, req):
         return self.do_open(SafeHTTPSConnection, req, context=self._context)
+
+
+class DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    """For requests that go to a configured proxy: no address check on the proxy, deadlines only."""
+    def http_open(self, req):
+        return self.do_open(DeadlineHTTPConnection, req)
+
+
+class DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(DeadlineHTTPSConnection, req, context=self._context)
 
 
 # Bodies ------------------------------------------------------------------------------------
@@ -276,6 +440,26 @@ def read_limited(response, max_bytes: int, deadline: float | None = None, chunk:
             raise ResponseTooLarge(f"body exceeds the {max_bytes} byte limit")
         del buf[max_bytes:]
     return bytes(buf)
+
+
+def iter_chunks(response, max_bytes: int, deadline: float | None = None, chunk: int = 64 * 1024):
+    """Yield body chunks (read1 based, deadline checked between them). Raises ResponseTooLarge / DeadlineExceeded."""
+    real = isinstance(response, http.client.HTTPResponse)
+    reader = response.read1 if real else response.read
+    total = 0
+    while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DeadlineExceeded("download took too long")
+            _shrink_socket_timeout(response, remaining)
+        part = reader(chunk)
+        if not part:
+            return
+        total += len(part)
+        if total > max_bytes:
+            raise ResponseTooLarge(f"body exceeds the {max_bytes} byte limit")
+        yield part
 
 
 def _shrink_socket_timeout(response, remaining: float):
@@ -333,9 +517,10 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                 try:
                     if method == "CONNECT":
                         host, port = _split_hostport(target, 443)
-                        remote = self._open_remote(host, port)
+                        remote, ip = self._open_remote(host, port)
                         if srv.upstream:
-                            self._upstream_connect(remote, host, port)
+                            # tell the upstream the validated address, not the name: it cannot resolve it differently
+                            self._upstream_connect(remote, ip, port)
                         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         if leftover:
                             remote.sendall(leftover)
@@ -344,9 +529,10 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                         if u.scheme != "http" or not u.hostname:
                             raise BlockedAddressError("only absolute http:// URLs are proxied")
                         host, port = u.hostname, u.port or 80
-                        remote = self._open_remote(host, port)
+                        remote, ip = self._open_remote(host, port)
                         path = (u.path or "/") + (("?" + u.query) if u.query else "")
-                        req_target = target if srv.upstream else path
+                        ip_host = f"[{ip}]" if ":" in ip else ip
+                        req_target = f"http://{ip_host}:{port}{path}" if srv.upstream else path
                         out = [f"{method} {req_target} HTTP/1.1"]
                         for ln in lines[1:]:
                             name = ln.split(":", 1)[0].strip().lower()
@@ -386,14 +572,14 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
         addrs = resolve_public(host, port)
         if srv.upstream:
             u = urllib.parse.urlsplit(srv.upstream)
-            return socket.create_connection((u.hostname, u.port or 8080), timeout=10)
+            return socket.create_connection((u.hostname, u.port or 8080), timeout=10), addrs[0][1]
         last = None
         for family, ip in addrs:
             try:
                 s = socket.socket(family, socket.SOCK_STREAM)
                 s.settimeout(10)
                 s.connect((ip, port))
-                return s
+                return s, ip
             except OSError as e:
                 last = e
                 s.close()
@@ -402,7 +588,8 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
     def _upstream_connect(self, remote, host, port):
         srv = self.server
         auth = srv.upstream_auth_header()
-        remote.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}\r\n\r\n".encode("latin-1"))
+        hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        remote.sendall(f"CONNECT {hp} HTTP/1.1\r\nHost: {hp}\r\n{auth}\r\n\r\n".encode("latin-1"))
         remote.settimeout(15)
         resp = b""
         while b"\r\n\r\n" not in resp:

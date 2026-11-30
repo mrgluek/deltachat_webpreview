@@ -17,7 +17,7 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:size=384m,mode=1777
-    pids_limit: 512
+    pids_limit: 1024
     logging:
       driver: json-file
       options:
@@ -64,6 +64,7 @@ services:
       - DELETE_DEVICE_AFTER=${DELETE_DEVICE_AFTER:-3600}
       - DOWNLOAD_LIMIT=${DOWNLOAD_LIMIT:-65536}
       - WEB_JOB_SLOTS=${WEB_JOB_SLOTS:-4}
+      - HEAVY_JOB_SLOTS=${HEAVY_JOB_SLOTS:-3}
       - MONOLITH_SLOTS=${MONOLITH_SLOTS:-1}
       - JOB_QUEUE_LIMIT=${JOB_QUEUE_LIMIT:-24}
       - HEAVY_HOURLY_GLOBAL=${HEAVY_HOURLY_GLOBAL:-200}

@@ -28,7 +28,7 @@ class IpRules(unittest.TestCase):
         "100.64.0.1", "100.127.255.254",  # CGNAT / Tailscale (finding 2.2)
         "198.18.0.1", "224.0.0.1", "255.255.255.255", "192.0.0.8",
         "::1", "::", "fe80::1", "fc00::1", "fd12:3456::1", "ff02::1", "2001:db8::1", "2002:7f00:1::1",
-        "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:100.64.0.1", "64:ff9b::7f00:1", "64:ff9b::a00:1",
+        "::7f00:1", "::a9fe:a9fe", "::ffff:0:7f00:1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:100.64.0.1", "64:ff9b::7f00:1", "64:ff9b::a00:1",
     ]
     ALLOWED = ["93.184.216.34", "8.8.8.8", "1.1.1.1", "100.63.255.255", "100.128.0.1", "2606:4700:4700::1111",
                "::ffff:8.8.8.8"]
@@ -74,6 +74,10 @@ class Resolve(unittest.TestCase):
         with patch("socket.getaddrinfo", return_value=_info(PUBLIC_IP) + _info("10.0.0.5")):
             with self.assertRaises(netsafe.BlockedAddressError):
                 netsafe.resolve_public("mixed.example.org", 80)
+
+    def test_example_hosts_are_not_special_at_connect_time(self):
+        with patch("socket.getaddrinfo", return_value=_info(PUBLIC_IP)):
+            self.assertEqual(netsafe.resolve_public("example.org", 443)[0][1], PUBLIC_IP)
 
     def test_cgnat_answer_is_blocked(self):
         with patch("socket.getaddrinfo", return_value=_info("100.64.0.7")):
@@ -146,6 +150,53 @@ class Pinning(unittest.TestCase):
 def _plain_open(url, timeout):
     """A plain opener: bot.py installs the filtering opener globally, and these servers are on loopback."""
     return urllib.request.build_opener().open(url, timeout=timeout)
+
+
+class Deadlines(unittest.TestCase):
+    """Review finding: a tarpit in connect/headers must not hold a worker forever."""
+
+    def test_header_tarpit_is_cut_off(self):
+        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(5)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+
+        def tarpit():
+            c, _ = srv.accept()
+            try:
+                c.sendall(b"HTTP/1.1 200 OK\r\nX-A: ")
+                while not stop.is_set():
+                    c.sendall(b"a"); time.sleep(0.3)
+            except OSError:
+                pass
+        threading.Thread(target=tarpit, daemon=True).start()
+        self.addCleanup(lambda: (stop.set(), srv.close()))
+        opener = urllib.request.build_opener(netsafe.DeadlineHTTPHandler)
+        t0 = time.monotonic()
+        with netsafe.limits(header=1.5, total=5):
+            try:
+                opener.open(f"http://127.0.0.1:{port}/", timeout=5)  # may return a truncated response or raise
+            except Exception:
+                pass
+        self.assertLess(time.monotonic() - t0, 4)  # without the reaper this blocks for as long as the server dribbles
+
+    def test_iter_chunks_deadline_and_cap(self):
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+            def do_GET(self):
+                self.send_response(200); self.end_headers()
+                try:
+                    for _ in range(100):
+                        self.wfile.write(b"x"); self.wfile.flush(); time.sleep(0.2)
+                except OSError:
+                    pass
+            def log_message(self, *a): pass
+        s = _Server(H); self.addCleanup(s.close)
+        t0 = time.monotonic()
+        with _plain_open(s.url, 10) as r:
+            with self.assertRaises(netsafe.DeadlineExceeded):
+                for _ in netsafe.iter_chunks(r, 1_000_000, time.monotonic() + 1.0):
+                    pass
+        self.assertLess(time.monotonic() - t0, 3.0)
 
 
 class _Server:
@@ -301,7 +352,7 @@ class Proxy(unittest.TestCase):
             self.assertNotIn("pa55", p.url)
             resp = self._raw(p, b"GET http://news.example.ru/a?b=1 HTTP/1.1\r\nHost: news.example.ru\r\n\r\n")
         self.assertTrue(resp.endswith(b"up"))
-        self.assertEqual(seen["line"], "GET http://news.example.ru/a?b=1 HTTP/1.1")
+        self.assertEqual(seen["line"], f"GET http://{PUBLIC_IP}:80/a?b=1 HTTP/1.1")  # pinned to the validated address
         import base64
         self.assertEqual(seen["auth"], "Basic " + base64.b64encode(b"user:pa55").decode())
 

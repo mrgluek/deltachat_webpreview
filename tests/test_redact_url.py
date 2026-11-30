@@ -62,6 +62,7 @@ class TestProxyLogsHaveNoCredentials(unittest.TestCase):
              patch.object(bot, "JINA_PROXY_URL", ""), \
              patch.object(bot, "INSTAGRAM_PROXY_URL", ""), \
              patch.object(bot, "ARCHIVE_TODAY_PROXY_URL", ""), \
+             patch.object(bot, "_is_internal_or_invalid_url", return_value=False), \
              patch("urllib.request.build_opener", return_value=opener), \
              patch("urllib.request.urlopen", return_value=MagicMock()):
             with self.assertLogs(bot.logger, level="DEBUG") as cm:

@@ -681,9 +681,13 @@ def get_or_create_url_hash(url: str) -> str:
             cursor = conn.cursor()
             
             # Check if already exists
-            cursor.execute("SELECT url_key FROM url_hashes WHERE url = ?", (clean_url,))
+            cursor.execute("SELECT url_key, created_at FROM url_hashes WHERE url = ?", (clean_url,))
             row = cursor.fetchone()
             if row:
+                # A key still in use must not be pruned: refresh it, at most once a day
+                if (row[1] or 0) < time.time() - 86400:
+                    cursor.execute("UPDATE url_hashes SET created_at = ? WHERE url_key = ?", (int(time.time()), row[0]))
+                    conn.commit()
                 return row[0]
             
             for attempt in range(MAX_HASH_ATTEMPTS):

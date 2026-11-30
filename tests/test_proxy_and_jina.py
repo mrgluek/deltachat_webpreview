@@ -207,17 +207,18 @@ class TestFetchFromJina(unittest.TestCase):
         mock_response.read.return_value = b"Title: Test\nMarkdown Content: test"
         mock_urlopen.return_value.__enter__.return_value = mock_response
 
-        # PROXY_URL (which can hold credentials) is never sent to Jina; only a separate
-        # JINA_CRAWL_PROXY_URL is
-        bot._fetch_from_jina("https://yandex.ru/news")
-        req = mock_urlopen.call_args[0][0]
-        self.assertIsInstance(req, urllib.request.Request)
-        self.assertIsNone(req.get_header("X-proxy-url"))
+        # PROXY_URL (which can hold credentials) is never sent to Jina. Without JINA_CRAWL_PROXY_URL
+        # a proxied domain is not sent to Jina at all.
+        with patch.object(bot, "JINA_CRAWL_PROXY_URL", ""):
+            self.assertEqual(bot._fetch_from_jina("https://yandex.ru/news"), (None, None, None, None))
+        mock_urlopen.assert_not_called()
 
         with patch.object(bot, "JINA_CRAWL_PROXY_URL", "http://203.0.113.9:3128"):
             bot._fetch_from_jina("https://yandex.ru/news")
         req = mock_urlopen.call_args[0][0]
+        self.assertIsInstance(req, urllib.request.Request)
         self.assertEqual(req.get_header("X-proxy-url"), "http://203.0.113.9:3128")
+        self.assertNotIn("127.0.0.1:8080", " ".join(v for _, v in req.header_items()))
 
 
 class TestDownloadCachedImage(unittest.TestCase):

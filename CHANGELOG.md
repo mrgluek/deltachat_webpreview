@@ -13,7 +13,9 @@ Security and load release: all 15 findings of the 2026-11-30 audit of 2.32.6.
 - **DNS rebinding and address gaps closed.** Every fetch resolves the name once, validates all addresses and connects to the validated address (SNI and certificate checks keep the host name); `100.64.0.0/10` and everything that is not a global address is blocked; a DNS error blocks the request instead of allowing it. `OGINSTAGRAM_HOST` may resolve to a private address only when set to something other than the public default.
 - **Admin by fingerprint only once one is stored.** An address match no longer makes a sender admin when `admin_dc_fingerprint` is set; the address still works until the first fingerprint is stored.
 - **Reader HTML and WebXDC:** title, URL and domain are HTML-escaped, the page body loses script-like tags, `on*` attributes and `javascript:` targets, and the template carries a Content-Security-Policy.
-- `PROXY_URL` is no longer sent to Jina. Set `JINA_CRAWL_PROXY_URL` to give Jina's crawler a proxy on purpose.
+- `PROXY_URL` is no longer sent to Jina. For `PROXY_DOMAINS` pages the bot now fetches through `PROXY_URL` itself and extracts text with readability; Jina is only a fallback, with `X-Proxy-Url` set to a separate `JINA_CRAWL_PROXY_URL` account (unset: Jina is not called for those domains).
+- Every socket has a wall-clock limit (20 s to headers, 90 s total, enforced by a reaper thread), so a tarpit server cannot hold a worker; proxied requests get the same limits and a pre-check of the target name; the `/archive` proxy tells an upstream proxy the validated address, not the name.
+- Three job pools (auto previews, commands, one archive run) so slow work of one kind cannot starve the others; `/ai`, `/google` and `/tldr` text/audio jobs are inside the limits too.
 - Captions: page titles and file names have `[`/`]` turned into parentheses, line breaks and bidi controls removed, and are cut to 200 characters.
 - `/webpreview on|off` and `/lang <code>` in a group now need the bot administrator (a 1:1 chat user may always change their own chat; `CHAT_SETTINGS_POLICY=members` restores the old behavior). The reply names who changed it.
 - Container: runs as the unprivileged user `app` (uid 10001), read-only root file system with a 384 MB `/tmp`, all capabilities dropped, `no-new-privileges`, and a pinned SHA-256 for the monolith download.
@@ -25,7 +27,7 @@ Security and load release: all 15 findings of the 2026-11-30 audit of 2.32.6.
 - Cache files are named with the URL hash, so two pages of one domain made in the same second no longer share a file.
 
 ### Changed
-- **Limits on work (new settings, see README):** `WEB_JOB_SLOTS=4` jobs at once, `MONOLITH_SLOTS=1`, `JOB_QUEUE_LIMIT=24` (more requests get ⏱), `HEAVY_HOURLY_GLOBAL=200` and `HEAVY_HOURLY_CHAT=40` per hour, `KEEP_HOURLY_LIMIT=30`, `CACHE_MAX_MB=1024` and `MIN_FREE_DISK_PERCENT=10` for `/download`. `/keep` is rate limited like the other commands.
+- **Limits on work (new settings, see README):** `WEB_JOB_SLOTS=4` automatic previews, `HEAVY_JOB_SLOTS=3` commands, `MONOLITH_SLOTS=1` archive runs at once, `JOB_QUEUE_LIMIT=24` per pool (more requests get ⏱), `HEAVY_HOURLY_GLOBAL=200` and `HEAVY_HOURLY_CHAT=40` per hour, `KEEP_HOURLY_LIMIT=30`, `CACHE_MAX_MB=1024` and `MIN_FREE_DISK_PERCENT=10` for `/download`. `/keep` is rate limited like the other commands.
 - Jina budget: `JINA_DAILY_LIMIT=400` calls per day and `JINA_USER_DAILY_LIMIT=40` per user. A missing preview image alone no longer triggers a Jina call.
 - A page can make the bot fetch at most 30 images (same URL once; other User-Agents are not tried after a 404).
 - Load: the YT Bot / TG Bridge check reads the members of a chat once per 10 minutes with one batch call (was two RPCs per member, twice, on every link) and is reset by member changes; the admin answer is cached for a minute and looked up only for users who are rate limited; no DNS on the event thread; `/stats` no longer calls Jina in the handler and is rate limited.
@@ -43,10 +45,12 @@ Security and load release: all 15 findings of the 2026-11-30 audit of 2.32.6.
 | CPU | 1.30 ms | 0.89 ms |
 | RPC calls for 1,000 rate-limit checks of distinct users | 2,001 | 0 |
 | RPC calls for 1,000 admin checks of one user | 2,001 | 2 |
-| Bytes read from a 300 MB stream (page / image) | 314,572,800 / 314,572,800 | 4,194,306 / 10,485,761 |
+| Bytes read from a 300 MB stream (page / image) | 314,572,800 / 314,572,800 | 2,097,153 / 10,485,761 |
 | 11 URLs with the same hash prefix | never returns | refused after 32 tries, 0.03 s |
 
 ### Deploy
+- New opt-in variable `JINA_CRAWL_PROXY_URL` (a separate proxy account for Jina's crawler); set it in `.env` once DevOps has created the account. Without it Jina is not used for `PROXY_DOMAINS` pages.
+- Run admin commands in the container as the app user: `docker compose exec -u app webpreview_bot python set_admin.py`.
 - First start after the upgrade: the entrypoint changes the owner of `./data` and `./webpreview` to uid 10001 (automatic, one time, needs no manual step; existing files stay readable). The compose file mounts the account directory at `/home/app/.config/webpreview` (was `/root/.config/webpreview`). Rolling back to 2.32.6 runs as root again and still reads the files.
 
 ## [2.32.6] - 2026-11-28

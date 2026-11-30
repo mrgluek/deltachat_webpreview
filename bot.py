@@ -62,7 +62,7 @@ CACHE_DIR = os.path.join("data", "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 CACHE_MAX_AGE = 86400  # 24 hours
  
-VERSION = "2.33.2"
+VERSION = "2.33.3"
 STANDARD_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 BOT_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
 NON_MOZILLA_USER_AGENT = "AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 deltachat-webpreview/1.0"
@@ -116,6 +116,23 @@ def _parse_jina_timeout(raw) -> float:
 
 
 JINA_TIMEOUT_SECONDS = _parse_jina_timeout(os.environ.get("JINA_TIMEOUT_SECONDS"))
+# At most this many Jina Reader requests run at once (all users, all paths), so a burst of slow calls
+# cannot fill the worker pools shared with other chats' previews
+JINA_MAX_CONCURRENT_DEFAULT = 2
+JINA_MAX_CONCURRENT_MAX = 4
+
+
+def _parse_jina_max_concurrent(raw) -> int:
+    """JINA_MAX_CONCURRENT: an integer, clamped to 1..4; anything else gives the default."""
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return JINA_MAX_CONCURRENT_DEFAULT
+    return max(1, min(JINA_MAX_CONCURRENT_MAX, value))
+
+
+JINA_MAX_CONCURRENT = _parse_jina_max_concurrent(os.environ.get("JINA_MAX_CONCURRENT"))
+_jina_slots = threading.BoundedSemaphore(JINA_MAX_CONCURRENT)
 JINA_BALANCE_ALERT_INTERVAL = 86400  # At most one private warning per day, across restarts
 _jina_balance_alert_lock = threading.Lock()
 _jina_balance_check_lock = threading.Lock()
@@ -3757,6 +3774,31 @@ def _fetch_from_jina(url: str, return_html: bool = False) -> tuple[str | None, s
     if not _jina_budget_ok():
         logger.warning(f"Jina budget used up, not fetching {url}")
         return None, None, None, None
+    # Wait for a slot for at most one request timeout. A call that gives up is not counted in the budget
+    # (the count is written below, after the slot is taken) and is flagged so that no failure is cached.
+    if not _jina_slots.acquire(timeout=JINA_TIMEOUT_SECONDS):
+        _job_ctx.jina_gave_up = True
+        logger.warning(f"Jina Reader busy ({JINA_MAX_CONCURRENT} calls running), gave up on {url} after {JINA_TIMEOUT_SECONDS:g} s")
+        return None, None, None, None
+    try:
+        return _fetch_from_jina_slot(url, return_html)
+    finally:
+        _jina_slots.release()
+
+
+def _jina_gave_up() -> bool:
+    """True if this thread's last Jina call gave up waiting for a slot (see _get_og_preview_data)."""
+    return bool(getattr(_job_ctx, "jina_gave_up", False))
+
+
+def _cache_og(urlhash, *args):
+    """add_cached_og, except when Jina was skipped for lack of a slot: the next attempt must really try."""
+    if _jina_gave_up():
+        return
+    database.add_cached_og(urlhash, *args)
+
+
+def _fetch_from_jina_slot(url: str, return_html: bool) -> tuple[str | None, str | None, str | None, str | None]:
     # In the background: a slow balance API must not delay the reply.
     threading.Thread(target=_check_jina_balance, name="jina-balance", daemon=True).start()
     jina_url = f"https://r.jina.ai/{url}"
@@ -4407,6 +4449,7 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
     Fetches the URL and extracts og:title (or fallback title) and og:image URL.
     Returns (title, og_image_url, is_invidious, warning, jina_markdown).
     """
+    _job_ctx.jina_gave_up = False
     jina_markdown = None
 
     # --- Telegram posts: use oEmbed API directly -------------------------
@@ -4908,7 +4951,7 @@ def _do_group_link_preview(bot, accid, chat_id, from_id, url: str):
         
         if title == "__FAILED_BLOCK__":
             # Cache failure for 1 hour to prevent redundant requests
-            database.add_cached_og(urlhash, "__FAILED_BLOCK__", image_url)
+            _cache_og(urlhash, "__FAILED_BLOCK__", image_url)
             logger.warning(f"Suppressing group preview for {url} due to hard failure block: {image_url}")
             return
         
@@ -4927,7 +4970,7 @@ def _do_group_link_preview(bot, accid, chat_id, from_id, url: str):
             img_cache_path = _download_cached_image(image_url, urlhash)
             
         # 7. Add to SQLite cache
-        database.add_cached_og(urlhash, title, img_cache_path, warning, jina_markdown)
+        _cache_og(urlhash, title, img_cache_path, warning, jina_markdown)
         
         # 8. Send to group
         if img_cache_path and os.path.exists(img_cache_path):
@@ -5174,11 +5217,11 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
                     return
                 cached_og = {"title": og_title, "image_path": og_image, "warning": warning, "jina_markdown": jina_markdown}
         elif og_title == "__FAILED_BLOCK__":
-            database.add_cached_og(urlhash, "__FAILED_BLOCK__", og_image)
+            _cache_og(urlhash, "__FAILED_BLOCK__", og_image)
             cached_og = {"title": "__FAILED_BLOCK__", "image_path": og_image, "warning": None, "jina_markdown": None}
         else:
             img_cache_path = _download_cached_image(og_image, urlhash) if og_image else None
-            database.add_cached_og(urlhash, og_title, img_cache_path, warning, jina_markdown)
+            _cache_og(urlhash, og_title, img_cache_path, warning, jina_markdown)
             cached_og = {"title": og_title, "image_path": img_cache_path, "warning": warning, "jina_markdown": jina_markdown}
 
         if cached_og and cached_og.get("title") == "__FAILED_BLOCK__":

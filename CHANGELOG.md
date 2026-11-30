@@ -4,6 +4,11 @@ All notable changes to the Delta Chat WebPreview Bot will be documented in this 
 
 ## [Unreleased]
 
+## [2.33.6] - 2026-11-30
+
+### Fixed
+- **`.gitignore` did not cover `.env` files and `.bak` copies.** A plain `git add -A` on a host could have committed secrets such as `.env` or `.env.bak-20261127-openrouter`. Now ignored: `.env`, `.env.*`, `*.bak` and `*.env.bak*`. `.env.example` stays tracked.
+
 ## [2.33.5] - 2026-11-30
 
 ### Fixed

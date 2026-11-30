@@ -5,3 +5,8 @@ __pycache__/
 .env.local
 webpreview/
 .claude/worktrees/
+.env
+.env.*
+!.env.example
+*.bak
+*.env.bak*

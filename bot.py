@@ -62,7 +62,7 @@ CACHE_DIR = os.path.join("data", "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 CACHE_MAX_AGE = 86400  # 24 hours
  
-VERSION = "2.33.1"
+VERSION = "2.33.2"
 STANDARD_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 BOT_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
 NON_MOZILLA_USER_AGENT = "AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 deltachat-webpreview/1.0"
@@ -99,6 +99,23 @@ JINA_DAILY_LIMIT = int(os.environ.get("JINA_DAILY_LIMIT", "") or 400)
 JINA_USER_DAILY_LIMIT = int(os.environ.get("JINA_USER_DAILY_LIMIT", "") or 40)
 # Optional proxy for the pages Jina itself crawls (sent as X-Proxy-Url). PROXY_URL is never sent to Jina.
 JINA_CRAWL_PROXY_URL = os.environ.get("JINA_CRAWL_PROXY_URL", "").strip()
+# Seconds one Jina Reader request may take (Jina crawling through a proxy can need ~20 s)
+JINA_TIMEOUT_DEFAULT = 45.0
+JINA_TIMEOUT_MAX = 120.0
+
+
+def _parse_jina_timeout(raw) -> float:
+    """JINA_TIMEOUT_SECONDS: a positive finite number, clamped to JINA_TIMEOUT_MAX; anything else gives the default."""
+    try:
+        value = float(str(raw or "").strip())
+    except ValueError:
+        return JINA_TIMEOUT_DEFAULT
+    if not (value > 0) or value == float("inf"):
+        return JINA_TIMEOUT_DEFAULT
+    return min(value, JINA_TIMEOUT_MAX)
+
+
+JINA_TIMEOUT_SECONDS = _parse_jina_timeout(os.environ.get("JINA_TIMEOUT_SECONDS"))
 JINA_BALANCE_ALERT_INTERVAL = 86400  # At most one private warning per day, across restarts
 _jina_balance_alert_lock = threading.Lock()
 _jina_balance_check_lock = threading.Lock()
@@ -3765,8 +3782,12 @@ def _fetch_from_jina(url: str, return_html: bool = False) -> tuple[str | None, s
         if JINA_CRAWL_PROXY_URL and _should_use_proxy(url):
             logger.info(f"Adding X-Proxy-Url header for Jina crawl request to {url}: {redact_url(JINA_CRAWL_PROXY_URL)}")
             req.add_header('X-Proxy-Url', JINA_CRAWL_PROXY_URL)
-        with _urlopen(req, timeout=15) as response:
-            text_bytes = _read_body(response, 1024 * 1024, strict=False)  # up to 1 MB of content
+        # netsafe's wall-clock deadlines (20 s for headers, 90 s total by default) would cut a slow
+        # Jina crawl first, so they are raised to the Jina timeout for this request.
+        jina_timeout = JINA_TIMEOUT_SECONDS
+        with netsafe.limits(header=jina_timeout + 5, total=jina_timeout + 30), \
+                _urlopen(req, timeout=jina_timeout) as response:
+            text_bytes = _read_body(response, 1024 * 1024, _deadline(jina_timeout), strict=False)  # up to 1 MB of content
             text = _decode_html(text_bytes, response.headers)
             if return_html:
                 return None, None, text, None

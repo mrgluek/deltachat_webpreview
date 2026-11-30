@@ -104,6 +104,7 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `HEAVY_JOB_SLOTS` | `/preview`, `/webxdc`, `/download`, `/keep`, `/tldr`, `/ai`, `/google` jobs at the same time. | `3` |
 | `JINA_DAILY_LIMIT` | Jina Reader calls per 24 h for all users together (`0` = no limit). | `400` |
 | `JINA_USER_DAILY_LIMIT` | Jina Reader calls per 24 h for one user (`0` = no limit). | `40` |
+| `JINA_TIMEOUT_SECONDS` | Seconds one Jina Reader request may take, headers and body (Jina crawling through a proxy can need ~20 s). Invalid or non-positive: default; capped at `120`. A slow call holds a worker slot for this long. | `45` |
 | `WEB_JOB_SLOTS` | Automatic link previews and direct image links that run at the same time. | `4` |
 | `MONOLITH_SLOTS` | `/archive` and `/previewjs` runs (monolith processes) at the same time. | `1` |
 | `JOB_QUEUE_LIMIT` | Running plus waiting jobs per pool (auto, heavy, archive); further requests get a ⏱ reaction instead of piling up. | `24` |

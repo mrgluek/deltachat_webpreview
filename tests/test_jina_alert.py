@@ -245,3 +245,51 @@ class TestJinaBalanceCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestJinaTimeout(unittest.TestCase):
+    def test_parse(self):
+        p = bot._parse_jina_timeout
+        self.assertEqual(p(None), 45.0)
+        self.assertEqual(p(""), 45.0)
+        self.assertEqual(p("30"), 30.0)
+        self.assertEqual(p("2.5"), 2.5)
+        for bad in ("abc", "0", "-5", "nan", "inf"):
+            self.assertEqual(p(bad), 45.0, bad)
+        self.assertEqual(p("100000"), bot.JINA_TIMEOUT_MAX)
+
+    def _run(self, timeout):
+        seen = {}
+
+        def fake_urlopen(req, timeout=None):
+            seen["timeout"] = timeout
+            seen["limits"] = (getattr(bot.netsafe._limits, "header", None), getattr(bot.netsafe._limits, "total", None))
+            resp = MagicMock()
+            resp.__enter__.return_value = resp
+            resp.headers = {}
+            resp.read.side_effect = [b"Title: T\n\nMarkdown Content:\nbody", b""]
+            return resp
+
+        with patch.object(bot, "JINA_TIMEOUT_SECONDS", timeout), \
+                patch.object(bot, "_urlopen", side_effect=fake_urlopen), \
+                patch("bot._jina_budget_ok", return_value=True), \
+                patch("bot._check_jina_balance"), patch("bot.database.log_api_call"):
+            bot._fetch_from_jina("https://example.org/a")
+        return seen
+
+    def test_default_reaches_request_and_outer_deadlines_are_not_shorter(self):
+        seen = self._run(bot.JINA_TIMEOUT_SECONDS)
+        self.assertEqual(seen["timeout"], 45.0)
+        header, total = seen["limits"]
+        self.assertGreater(header, 45.0)
+        self.assertGreater(total, header)
+        self.assertGreater(header, bot.netsafe.HEADER_DEADLINE)
+
+    def test_override_reaches_request(self):
+        seen = self._run(60.0)
+        self.assertEqual(seen["timeout"], 60.0)
+        self.assertGreater(seen["limits"][0], 60.0)
+
+    def test_limits_do_not_leak(self):
+        self._run(45.0)
+        self.assertIsNone(getattr(bot.netsafe._limits, "header", None))

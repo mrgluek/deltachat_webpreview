@@ -105,6 +105,8 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `JINA_DAILY_LIMIT` | Jina Reader calls per 24 h for all users together (`0` = no limit). | `400` |
 | `JINA_USER_DAILY_LIMIT` | Jina Reader calls per 24 h for one user (`0` = no limit). | `40` |
 | `JINA_TIMEOUT_SECONDS` | Seconds one Jina Reader request may take, headers and body (Jina crawling through a proxy can need ~20 s). Invalid or non-positive: default; capped at `120`. A slow call holds a worker slot for this long. | `45` |
+| `JINA_MAX_CONCURRENT` | Jina Reader requests that run at once, for all users and all paths (`/tldr`, reader mode, preview fallback). A call that finds no free slot waits at most `JINA_QUEUE_WAIT_SECONDS`, then fails like any other Jina failure. Invalid: default; out of range: clamped to `1`-`4`. | `2` |
+| `JINA_QUEUE_WAIT_SECONDS` | How long a Jina call waits for a free `JINA_MAX_CONCURRENT` slot before it fails (the user can retry). `0` = fail at once. Invalid or negative: default; capped at `JINA_TIMEOUT_SECONDS`. A failed wait is not counted in the Jina budget and caches nothing. | `5` |
 | `WEB_JOB_SLOTS` | Automatic link previews and direct image links that run at the same time. | `4` |
 | `MONOLITH_SLOTS` | `/archive` and `/previewjs` runs (monolith processes) at the same time. | `1` |
 | `JOB_QUEUE_LIMIT` | Running plus waiting jobs per pool (auto, heavy, archive); further requests get a ⏱ reaction instead of piling up. | `24` |

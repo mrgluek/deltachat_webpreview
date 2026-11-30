@@ -62,7 +62,7 @@ CACHE_DIR = os.path.join("data", "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 CACHE_MAX_AGE = 86400  # 24 hours
  
-VERSION = "2.33.3"
+VERSION = "2.33.4"
 STANDARD_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 BOT_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
 NON_MOZILLA_USER_AGENT = "AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 deltachat-webpreview/1.0"
@@ -612,13 +612,29 @@ MAX_API_BYTES = 4 * 1024 * 1024         # JSON answers of Gemini, KaraKeep, Wayb
 MAX_PROBE_BYTES = 512 * 1024            # OG / metadata probes (head of a page)
 FETCH_DEADLINE = 20.0                   # seconds for one page or one image, connect to last byte
 DOWNLOAD_DEADLINE = 180.0              # seconds for one /download file
-MAX_IMAGE_PIXELS = 40_000_000           # decoded size guard (decompression bombs)
+# Decoded size guard (decompression bombs) and peak memory per image job: one decoded frame is
+# width x height x 4 bytes (RGBA) and the resize path holds a second copy of it. 2.33.0 to 2.33.3
+# allowed 40 MP (about 320 MB per job); 20 MP lets 8 jobs share the 2 GB container.
+MAX_IMAGE_PIXELS = _env_int("MAX_IMAGE_PIXELS", 20_000_000, 4_000_000, 100_000_000)
+MAX_JPEG_SOURCE_PIXELS = 200_000_000    # a JPEG may be this large in the header if draft() can reduce it
 MAX_ANIMATION_PIXELS = 200_000_000      # width x height x frames of one animation
 MAX_ANIMATION_FRAMES = 60               # more frames than this: only the first frame is kept
+# Pillow's WebP encoder takes all frames as a list, so every resized frame is held until the file is
+# written. Frames x output width x output height is capped at 20 MP (80 MB as RGBA); a longer or
+# larger animation is scaled down to fit, and kept as a still first frame below MIN_ANIMATION_DIM.
+MAX_ANIMATION_OUTPUT_PIXELS = 20_000_000
+# Source side: GIF/WebP/APNG frames are decoded one at a time (ImageSequence), but the decoder keeps
+# the canvas and the previous frame too, and an RGBA resize makes a premultiplied copy: about 5 full
+# frames at once. A frame above this size is not animated (still first frame).
+MAX_ANIMATION_FRAME_PIXELS = 6_000_000
+MIN_ANIMATION_DIM = 240
 MAX_INLINE_IMAGES = 30                  # images fetched per generated document
 MAX_INLINE_IMAGE_TOTAL = 20 * 1024 * 1024
 INLINE_IMAGES_DEADLINE = 60.0
-Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+# Pillow raises DecompressionBombError at Image.open() above 2x its limit and only warns below that, so
+# its limit follows the setting but must leave room for large JPEGs that draft() can reduce. The
+# explicit check in _open_image is what refuses an image.
+Image.MAX_IMAGE_PIXELS = max(MAX_IMAGE_PIXELS, MAX_JPEG_SOURCE_PIXELS // 2)
 
 
 def _deadline(seconds: float = FETCH_DEADLINE) -> float:
@@ -639,12 +655,26 @@ def _read_api(response) -> bytes:
 
 
 def _open_image(source) -> "Image.Image":
-    """Open image bytes (or a path) and refuse decompression bombs before any pixel is decoded."""
+    """Open image bytes (or a path) and refuse images over MAX_IMAGE_PIXELS before any pixel is decoded.
+
+    A JPEG over the limit is reduced to 1/2, 1/4 or 1/8 by the decoder (Image.draft) when that gets it
+    under the limit; img.original_size then holds the real dimensions. Every other format is refused.
+    """
     img = Image.open(io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source)
-    w, h = img.size
-    if w * h > MAX_IMAGE_PIXELS:
+    try:
+        w, h = img.size
+        img.original_size = (w, h)
+        if w * h > MAX_IMAGE_PIXELS and w * h <= MAX_JPEG_SOURCE_PIXELS and img.format in ("JPEG", "MPO"):
+            for scale in (2, 4, 8):
+                if -(-w // scale) * -(-h // scale) <= MAX_IMAGE_PIXELS:
+                    img.draft(img.mode, (w // scale, h // scale))
+                    break  # draft() may pick a smaller scale or none: the size is checked below
+        rw, rh = img.size
+        if rw * rh > MAX_IMAGE_PIXELS:
+            raise ValueError(f"image too large to process ({w}x{h} pixels)")
+    except Exception:
         img.close()
-        raise ValueError(f"image too large to process ({w}x{h} pixels)")
+        raise
     return img
 
 
@@ -1908,7 +1938,17 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
     n_frames = getattr(img, "n_frames", 1)
     # Animations with too many frames would need n_frames * pixels of memory: keep the first frame only
     is_animated = (getattr(img, "is_animated", False) and 1 < n_frames <= MAX_ANIMATION_FRAMES
+                   and orig_width * orig_height <= MAX_ANIMATION_FRAME_PIXELS
                    and orig_width * orig_height * n_frames <= MAX_ANIMATION_PIXELS)
+
+    anim_width, anim_height = new_width, new_height
+    if is_animated and n_frames * new_width * new_height > MAX_ANIMATION_OUTPUT_PIXELS:
+        scale = (MAX_ANIMATION_OUTPUT_PIXELS / (n_frames * new_width * new_height)) ** 0.5
+        anim_width, anim_height = max(1, int(new_width * scale)), max(1, int(new_height * scale))
+        if max(anim_width, anim_height) < MIN_ANIMATION_DIM:
+            is_animated = False  # too many frames to keep at a useful size: still first frame
+        else:
+            new_width, new_height = anim_width, anim_height
 
     if is_animated:
         frames = []
@@ -1917,9 +1957,10 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
             dur = frame.info.get("duration", 100)
             durations.append(dur if isinstance(dur, int) and dur > 0 else 100)
 
-            f = frame.copy()
             if new_width != orig_width or new_height != orig_height:
-                f = f.resize((new_width, new_height), Image.Resampling.LANCZOS)
+                f = frame.resize((new_width, new_height), Image.Resampling.LANCZOS)  # a new image: no full-size copy first
+            else:
+                f = frame.copy()  # the iterator reuses its frame object
 
             has_alpha = "transparency" in f.info or f.mode in ("RGBA", "LA", "P")
             target_mode = "RGBA" if has_alpha else "RGB"
@@ -1943,9 +1984,9 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
     else:
         if getattr(img, "n_frames", 1) > 1:
             img.seek(0)
-        f = img.copy() if (new_width != orig_width or new_height != orig_height) else img
+        f = img
         if new_width != orig_width or new_height != orig_height:
-            f = f.resize((new_width, new_height), Image.Resampling.LANCZOS)
+            f = f.resize((new_width, new_height), Image.Resampling.LANCZOS)  # no full-size copy first: resize() makes the new image
 
         has_alpha = "transparency" in f.info or f.mode in ("RGBA", "LA", "P")
         target_mode = "RGBA" if has_alpha else "RGB"
@@ -2005,7 +2046,7 @@ def _download_and_compress_image(url: str, chat_id: int) -> tuple[bool, str, str
         # Compress and convert to WebP
         try:
             img = _open_image(img_bytes)
-            orig_width, orig_height = img.size
+            orig_width, orig_height = getattr(img, "original_size", img.size)  # the file's size, not the draft's
             orig_size_str = _format_size(len(img_bytes))
             
             # Determine original format
@@ -4797,7 +4838,7 @@ def _download_cached_image(image_url: str, urlhash: str) -> str | None:
         from PIL import Image
         
         img = _open_image(response_data)
-        width, height = img.size
+        width, height = getattr(img, "original_size", img.size)
         
         cached_filename = f"og_{urlhash}.webp"
         cached_path = os.path.join(CACHE_DIR, cached_filename)

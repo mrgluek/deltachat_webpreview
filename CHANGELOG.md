@@ -4,6 +4,27 @@ All notable changes to the Delta Chat WebPreview Bot will be documented in this 
 
 ## [Unreleased]
 
+## [2.33.4] - 2026-11-30
+
+### Changed
+- **Lower peak memory per image job, so `WEB_JOB_SLOTS=8` fits in the 2 GB container.** The largest image the bot decodes is now `MAX_IMAGE_PIXELS` (default 20 MP, allowed 4 MP-100 MP; invalid value = default, out of range = clamped). Since 2.33.0 it was a fixed 40 MP, with no memory budget behind it: one 40 MP RGBA image took about 510 MB of RSS (measured), so 8 slots could not fit. At 20 MP the same job takes about 190 MB. PNG, WebP, GIF and BMP between 20 and 40 MP no longer get a preview.
+- **JPEGs over the limit are decoded at 1/2, 1/4 or 1/8 size** (`Image.draft`), so 24-50 MP camera photos still get a preview. The size is checked again after `draft()`; a JPEG that is still over the limit (or whose header says over 200 MP) is refused. The preview text still shows the real dimensions.
+- Resizing no longer makes a full-size copy of the image first (still image and each animation frame). Pillow's `LANCZOS` on RGBA makes one more full-size copy, so the peak is now about 2 x width x height x 4 bytes instead of 3 x.
+- Pillow's own limit follows the setting but is kept above half of the 200 MP JPEG header cap: Pillow raises at `Image.open()` above 2x its limit, which would refuse a 48 MP JPEG before `draft()` can run. `_open_image` is the only `Image.open` in the bot; its explicit pixel check is what refuses an image.
+
+Measured peak RSS of one preview job (`_download_and_compress_image`, Pillow 13.0, macOS, flat-colour test images, input bytes included):
+
+| Image | 2.33.3 | 2.33.4 |
+|---|---|---|
+| 40 MP RGBA PNG | +512 MB | refused (no decode) |
+| 40 MP RGB JPEG | +346 MB | +68 MB (decoded at 1/2) |
+| 48 MP RGB JPEG | refused | +68 MB (decoded at 1/2) |
+| 20 MP RGBA PNG | (not measured; about +510 MB at 40 MP) | +188 MB |
+| 60 frames of 1600x1600 GIF | +306 MB | +261 MB |
+
+### Added
+- `MAX_IMAGE_PIXELS` setting (README, `.env.example`, `docker-compose.yml`).
+
 ## [2.33.3] - 2026-11-30
 
 ### Changed

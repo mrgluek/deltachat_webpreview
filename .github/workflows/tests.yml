@@ -23,6 +23,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Validate docker-compose.yml
+        run: docker compose -f docker-compose.yml config -q
+
       - name: Run unit tests
         run: |
           python -m unittest discover -s tests -p "test_*.py" -v

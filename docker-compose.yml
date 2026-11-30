@@ -17,7 +17,6 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:size=384m,mode=1777
-    pids_limit: 1024
     logging:
       driver: json-file
       options:
@@ -81,3 +80,4 @@ services:
         limits:
           cpus: '2'
           memory: 2G
+          pids: 1024

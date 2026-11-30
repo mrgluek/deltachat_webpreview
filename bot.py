@@ -13,6 +13,7 @@ import contextlib
 import urllib
 import urllib.request
 import urllib.parse
+import urllib.error
 import hashlib
 import ipaddress
 import socket
@@ -24,6 +25,7 @@ from deltabot_cli import BotCli
 
 import database
 import dc_fingerprint
+import netsafe
 import transports_view
 from bs4 import BeautifulSoup
 from readability import Document
@@ -60,7 +62,7 @@ CACHE_DIR = os.path.join("data", "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 CACHE_MAX_AGE = 86400  # 24 hours
  
-VERSION = "2.32.6"
+VERSION = "2.33.0"
 STANDARD_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 BOT_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
 NON_MOZILLA_USER_AGENT = "AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 deltachat-webpreview/1.0"
@@ -92,10 +94,16 @@ WAYBACK_SECRET_KEY = os.environ.get("WAYBACK_SECRET_KEY", "").strip()
 # Jina AI key (opt-in via env)
 JINA_API_KEY = os.environ.get("JINA_API_KEY", "").strip()
 JINA_PROXY_URL = os.environ.get("JINA_PROXY_URL", "").strip()
+# Jina is paid per token: daily budgets (0 = no limit) so that one user cannot drain the balance
+JINA_DAILY_LIMIT = int(os.environ.get("JINA_DAILY_LIMIT", "") or 400)
+JINA_USER_DAILY_LIMIT = int(os.environ.get("JINA_USER_DAILY_LIMIT", "") or 40)
+# Optional proxy for the pages Jina itself crawls (sent as X-Proxy-Url). PROXY_URL is never sent to Jina.
+JINA_CRAWL_PROXY_URL = os.environ.get("JINA_CRAWL_PROXY_URL", "").strip()
 JINA_BALANCE_ALERT_INTERVAL = 86400  # At most one private warning per day, across restarts
 _jina_balance_alert_lock = threading.Lock()
 _jina_balance_check_lock = threading.Lock()
 _jina_balance_last_check = None
+_jina_balance_value = None  # last balance the hourly check saw
 JINA_LOW_BALANCE_THRESHOLD = 1_000_000
 JINA_BALANCE_CHECK_INTERVAL = 3600
 
@@ -181,6 +189,9 @@ def _ai_available() -> bool:
 
 # OGInstagram embed proxy settings (opt-in via env, https://github.com/seirenkr/OGInstagram)
 OGINSTAGRAM_HOST = os.environ.get("OGINSTAGRAM_HOST", "oginstagram.com").strip().rstrip("/")
+# Only a host the operator named explicitly may skip the private-address checks (it can be a
+# container on the Docker network); the built-in default is public and gets no exemption.
+_OGINSTAGRAM_HOST_EXPLICIT = bool(os.environ.get("OGINSTAGRAM_HOST", "").strip())
 if not OGINSTAGRAM_HOST:
     OGINSTAGRAM_HOST = "oginstagram.com"
 
@@ -366,78 +377,52 @@ def _should_use_proxy(url: str) -> bool:
         pass
     return False
 
-def _is_internal_or_invalid_url(url: str) -> bool:
+def _og_exempt_host() -> str:
+    """Host from OGINSTAGRAM_HOST when the operator set it explicitly (it may be a private container)."""
+    if not _OGINSTAGRAM_HOST_EXPLICIT:
+        return ""
+    og_host = OGINSTAGRAM_HOST.lower()
+    if "://" in og_host:
+        og_host = og_host.split("://", 1)[1]
+    og_host = og_host.split("/")[0].split(":")[0]
+    # The public default (also what .env.example names) needs no exemption
+    return "" if og_host == "oginstagram.com" else og_host
+
+
+netsafe.EXEMPT_HOSTS.update(h for h in [_og_exempt_host()] if h)
+
+
+def _is_internal_or_invalid_url(url: str, resolve: bool = True) -> bool:
     """
-    Checks if a URL has an internal, private, reserved or invalid domain/IP address.
+    True if the URL must not be fetched: invalid, local-looking, a private/loopback/link-local/CGNAT/
+    other non-global address, or (with resolve=True) a name that resolves to one or does not resolve.
+
+    resolve=False does no DNS and is the only form allowed on the event thread. Every real
+    connection is pinned to a validated address by netsafe anyway, so this is an early, friendly
+    refusal and not the security boundary.
     """
     try:
         parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return True
         host = parsed.hostname
         if not host:
             return True
-            
-        host = host.lower()
-        
-        # Allow explicitly configured OGINSTAGRAM_HOST (e.g. internal docker container)
-        if OGINSTAGRAM_HOST:
-            og_host = OGINSTAGRAM_HOST.lower()
-            if "://" in og_host:
-                og_host = og_host.split("://", 1)[1]
-            og_host = og_host.split("/")[0].split(":")[0]
-            if og_host and (host == og_host or host.endswith("." + og_host)):
-                return False
-
-        # 1. Check obvious invalid/test hostnames
-        if host in ("localhost", "example", "example.com", "example.org", "example.net", "example.edu"):
+        _ = parsed.port  # raises ValueError for a bad port
+        if netsafe.static_host_blocked(host):
             return True
-            
-        # 1b. Check if host has a dot or is localhost / valid IP
-        if "." not in host and host != "localhost":
-            is_ip = False
+        if resolve:
             try:
-                ip_str = host.strip("[]")
-                ipaddress.ip_address(ip_str)
-                is_ip = True
-            except ValueError:
-                pass
-            if not is_ip:
+                netsafe.resolve_public(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
+            except netsafe.BlockedAddressError as e:
+                logger.debug(f"Blocked {redact_url(url)}: {e}")
                 return True
-            
-        # 2. Check local domain suffixes
-        local_suffixes = (".local", ".lan", ".home", ".internal", ".onion", ".test", ".invalid", ".localhost")
-        if host.endswith(local_suffixes):
-            return True
-            
-        # 3. Check if hostname is an IP address (IPv4 or IPv6) and check if it's private/loopback/link-local/reserved/unspecified
-        try:
-            ip_str = host.strip("[]")
-            ip = ipaddress.ip_address(ip_str)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-                return True
-        except ValueError:
-            # Not an IP address, which is fine
-            pass
-
-        # 4. Resolve domain name to verify it does not point to private/loopback/reserved IP (SSRF / DNS rebinding protection)
-        try:
-            ascii_host = host.encode("idna").decode("ascii")
-            addr_info = socket.getaddrinfo(ascii_host, None, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM)
-            for _, _, _, _, sockaddr in addr_info:
-                ip_str = sockaddr[0]
-                ip = ipaddress.ip_address(ip_str)
-                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-                    return True
-        except (socket.gaierror, socket.herror, UnicodeError, OSError):
-            # Network unavailable, resolution timeout, or invalid host in offline test environment; continue with static checks
-            pass
-            
     except ValueError as e:
         logger.debug(f"Invalid URL hostname syntax {url}: {e}")
         return True
     except Exception as e:
         logger.warning(f"Error checking internal/invalid URL {url}: {e}")
-        return True # Treat as invalid if parsing failed
-        
+        return True  # Treat as invalid if parsing failed
     return False
 
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -453,7 +438,21 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 # Install SafeRedirectHandler as default global opener for urllib.request.urlopen
-urllib.request.install_opener(urllib.request.build_opener(SafeRedirectHandler))
+urllib.request.install_opener(urllib.request.build_opener(
+    SafeRedirectHandler, netsafe.SafeHTTPHandler, netsafe.SafeHTTPSHandler))
+
+def _proxy_opener(proxy_handler):
+    """Opener for requests that go through a configured proxy: redirect checks and wall-clock deadlines."""
+    return urllib.request.build_opener(proxy_handler, SafeRedirectHandler,
+                                       netsafe.DeadlineHTTPHandler, netsafe.DeadlineHTTPSHandler)
+
+
+def _check_proxied_target(url: str):
+    """The proxy resolves the name itself, so the connection cannot be pinned; at least refuse names
+    that resolve (here) to a private address, and fail closed on DNS errors."""
+    if _is_internal_or_invalid_url(url):
+        raise urllib.error.URLError(netsafe.BlockedAddressError(f"blocked destination {redact_url(url)}"))
+
 
 def _copy_req(req_or_url):
     """Create a fresh Request copy without any attached proxy tunneling state."""
@@ -485,7 +484,7 @@ def _urlopen(req_or_url, timeout=None):
         if JINA_PROXY_URL:
             logger.info(f"Routing Jina request for {url} through Jina proxy: {redact_url(JINA_PROXY_URL)}")
             proxy_handler = urllib.request.ProxyHandler({'http': JINA_PROXY_URL, 'https': JINA_PROXY_URL})
-            opener = urllib.request.build_opener(proxy_handler, SafeRedirectHandler)
+            opener = _proxy_opener(proxy_handler)
             try:
                 return opener.open(req_or_url, timeout=timeout)
             except Exception as e:
@@ -515,9 +514,10 @@ def _urlopen(req_or_url, timeout=None):
                 is_ig = True
 
         if is_ig:
+            _check_proxied_target(url)
             logger.info(f"Routing Instagram request for {url} through Instagram proxy: {redact_url(INSTAGRAM_PROXY_URL)}")
             proxy_handler = urllib.request.ProxyHandler({'http': INSTAGRAM_PROXY_URL, 'https': INSTAGRAM_PROXY_URL})
-            opener = urllib.request.build_opener(proxy_handler, SafeRedirectHandler)
+            opener = _proxy_opener(proxy_handler)
             try:
                 return opener.open(req_or_url, timeout=timeout)
             except Exception as e:
@@ -529,9 +529,10 @@ def _urlopen(req_or_url, timeout=None):
     if any(domain == d or domain.endswith("." + d) for d in archive_domains):
         proxy = ARCHIVE_TODAY_PROXY_URL or PROXY_URL
         if proxy:
+            _check_proxied_target(url)
             logger.info(f"Routing archive request for {url} through proxy: {redact_url(proxy)}")
             proxy_handler = urllib.request.ProxyHandler({'http': proxy, 'https': proxy})
-            opener = urllib.request.build_opener(proxy_handler, SafeRedirectHandler)
+            opener = _proxy_opener(proxy_handler)
             try:
                 return opener.open(req_or_url, timeout=timeout)
             except Exception as e:
@@ -540,9 +541,10 @@ def _urlopen(req_or_url, timeout=None):
 
     # Standard requests matching PROXY_DOMAINS
     if _should_use_proxy(url):
+        _check_proxied_target(url)
         logger.info(f"Routing request for {url} through proxy: {redact_url(PROXY_URL)}")
         proxy_handler = urllib.request.ProxyHandler({'http': PROXY_URL, 'https': PROXY_URL})
-        opener = urllib.request.build_opener(proxy_handler, SafeRedirectHandler)
+        opener = _proxy_opener(proxy_handler)
         try:
             return opener.open(req_or_url, timeout=timeout)
         except Exception as e:
@@ -550,6 +552,49 @@ def _urlopen(req_or_url, timeout=None):
             return urllib.request.urlopen(_copy_req(req_or_url), timeout=timeout)
 
     return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+# ── Fetch limits (security audit 2.33.0): every body has a byte cap and a total deadline ──
+MAX_HTML_BYTES = 2 * 1024 * 1024        # pages for reader mode, /tldr, /ai, captions
+MAX_IMAGE_BYTES = 10 * 1024 * 1024      # one image
+MAX_API_BYTES = 4 * 1024 * 1024         # JSON answers of Gemini, KaraKeep, Wayback, ...
+MAX_PROBE_BYTES = 512 * 1024            # OG / metadata probes (head of a page)
+FETCH_DEADLINE = 20.0                   # seconds for one page or one image, connect to last byte
+DOWNLOAD_DEADLINE = 180.0              # seconds for one /download file
+MAX_IMAGE_PIXELS = 40_000_000           # decoded size guard (decompression bombs)
+MAX_ANIMATION_PIXELS = 200_000_000      # width x height x frames of one animation
+MAX_ANIMATION_FRAMES = 60               # more frames than this: only the first frame is kept
+MAX_INLINE_IMAGES = 30                  # images fetched per generated document
+MAX_INLINE_IMAGE_TOTAL = 20 * 1024 * 1024
+INLINE_IMAGES_DEADLINE = 60.0
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+
+def _deadline(seconds: float = FETCH_DEADLINE) -> float:
+    return time.monotonic() + seconds
+
+
+def _read_body(response, max_bytes: int, deadline: float | None = None, strict: bool = True) -> bytes:
+    """Read a response body with a byte cap and a total deadline (see netsafe.read_limited)."""
+    return netsafe.read_limited(response, max_bytes, deadline if deadline is not None else _deadline(), strict=strict)
+
+
+def _read_api(response) -> bytes:
+    """Body of a JSON / small text answer from a configured service: capped at MAX_API_BYTES."""
+    data = response.read(MAX_API_BYTES + 1)
+    if len(data) > MAX_API_BYTES:
+        raise netsafe.ResponseTooLarge(f"answer exceeds {MAX_API_BYTES} bytes")
+    return data
+
+
+def _open_image(source) -> "Image.Image":
+    """Open image bytes (or a path) and refuse decompression bombs before any pixel is decoded."""
+    img = Image.open(io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source)
+    w, h = img.size
+    if w * h > MAX_IMAGE_PIXELS:
+        img.close()
+        raise ValueError(f"image too large to process ({w}x{h} pixels)")
+    return img
+
 
 def _karakeep_enabled() -> bool:
     """Return True if KaraKeep integration is configured."""
@@ -1217,7 +1262,7 @@ def _call_gemini_models(
                 }
             )
             with _urlopen(req, timeout=min(40 if search else (60 if heavy else 20), remaining)) as resp:
-                body = json.loads(resp.read().decode('utf-8'))
+                body = json.loads(_read_api(resp).decode('utf-8'))
                 timeouts_in_row = 0
                 candidates = body.get("candidates", [])
                 if candidates:
@@ -1235,7 +1280,7 @@ def _call_gemini_models(
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
-                err_body = e.read().decode('utf-8', errors='ignore')
+                err_body = e.read(65536).decode('utf-8', errors='ignore')
             except Exception:
                 pass
             if tools_on and not search and e.code in (400, 403, 429):
@@ -1323,7 +1368,7 @@ def _call_openrouter_api(
                 }
             )
             with _urlopen(req, timeout=min(30, remaining)) as resp:
-                body = json.loads(resp.read().decode('utf-8'))
+                body = json.loads(_read_api(resp).decode('utf-8'))
             choices = body.get("choices") or []
             res_text = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
             if res_text and _OPENROUTER_REJECT_MODEL_RE.search(body.get("model") or ""):
@@ -1337,7 +1382,7 @@ def _call_openrouter_api(
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
-                err_body = e.read().decode('utf-8', errors='ignore')
+                err_body = e.read(65536).decode('utf-8', errors='ignore')
             except Exception:
                 pass
             logger.warning(f"OpenRouter HTTP Error {e.code} for model '{model_name}'. Details: {err_body[:500]}")
@@ -1662,7 +1707,7 @@ def _extract_url_from_msg_or_payload(payload: str, msg) -> str | None:
 
 def _format_preview_caption(title: str, url: str, mode: str, chat_id: int, jina_markdown: str | None = None) -> str:
     """Format caption for /preview and /webxdc, including 1-paragraph TL;DR if Gemini API is available."""
-    clean_title = (title or "Webpage").replace("[", "(").replace("]", ")")
+    clean_title = _caption_text(title or "Webpage")
     tldr = None
     if _ai_available():
         article_text = jina_markdown
@@ -1708,7 +1753,7 @@ def _save_jina_preview_to_cache(url: str, urlhash: str, title: str, jina_markdow
 
         downloaded_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M GMT")
         domain = urllib.parse.urlparse(url).netloc or "webpage"
-        final_html = READABILITY_HTML_TEMPLATE.format(
+        final_html = _render_reader_html(
             title=title,
             url=url,
             domain=domain,
@@ -1716,7 +1761,7 @@ def _save_jina_preview_to_cache(url: str, urlhash: str, title: str, jina_markdow
             downloaded_at=downloaded_at
         )
 
-        safe_fname = _safe_filename(domain, False)
+        safe_fname = _safe_filename(domain, False, f"{urlhash}readability")
         cache_path = os.path.join(CACHE_DIR, safe_fname)
         with open(cache_path, "w", encoding="utf-8") as f:
             f.write(final_html)
@@ -1808,7 +1853,10 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
             new_height = max_dim
             new_width = int(orig_width * (max_dim / orig_height))
 
-    is_animated = getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1
+    n_frames = getattr(img, "n_frames", 1)
+    # Animations with too many frames would need n_frames * pixels of memory: keep the first frame only
+    is_animated = (getattr(img, "is_animated", False) and 1 < n_frames <= MAX_ANIMATION_FRAMES
+                   and orig_width * orig_height * n_frames <= MAX_ANIMATION_PIXELS)
 
     if is_animated:
         frames = []
@@ -1841,6 +1889,8 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
             method=4,
         )
     else:
+        if getattr(img, "n_frames", 1) > 1:
+            img.seek(0)
         f = img.copy() if (new_width != orig_width or new_height != orig_height) else img
         if new_width != orig_width or new_height != orig_height:
             f = f.resize((new_width, new_height), Image.Resampling.LANCZOS)
@@ -1860,7 +1910,9 @@ def _download_and_compress_image(url: str, chat_id: int) -> tuple[bool, str, str
     Preserves animation for GIFs and animated WebPs.
     Returns (success, cached_filepath_or_error, compress_info_string).
     """
-    max_size = 10 * 1024 * 1024  # 10 MB
+    max_size = MAX_IMAGE_BYTES
+    deadline = _deadline()
+    tmpdir = None
     
     # Initialize fallback variables
     orig_width, orig_height = 0, 0
@@ -1892,17 +1944,15 @@ def _download_and_compress_image(url: str, chat_id: int) -> tuple[bool, str, str
                 except ValueError:
                     pass
             
-            # Download image bytes
-            img_bytes = response.read()
-            if len(img_bytes) > max_size:
-                return False, f"Image size exceeds 10 MB limit ({_format_size(len(img_bytes))})", ""
+            # Download image bytes (byte cap and total deadline)
+            try:
+                img_bytes = _read_body(response, max_size, deadline)
+            except netsafe.ResponseTooLarge:
+                return False, "Image size exceeds 10 MB limit", ""
             
         # Compress and convert to WebP
         try:
-            import io
-            from PIL import Image
-            
-            img = Image.open(io.BytesIO(img_bytes))
+            img = _open_image(img_bytes)
             orig_width, orig_height = img.size
             orig_size_str = _format_size(len(img_bytes))
             
@@ -1933,7 +1983,6 @@ def _download_and_compress_image(url: str, chat_id: int) -> tuple[bool, str, str
             filename = os.path.basename(path) or 'image'
             
             # Save as WebP (preserving animation if animated)
-            import tempfile
             tmpdir = tempfile.mkdtemp(prefix="image_webp_")
             cached_path = os.path.join(tmpdir, "compressed.webp")
             
@@ -1949,9 +1998,12 @@ def _download_and_compress_image(url: str, chat_id: int) -> tuple[bool, str, str
         except Exception as pillow_err:
             logger.warning(f"Pillow image compression failed: {pillow_err}. Falling back to original.")
             # Fallback: save original as is
-            import tempfile
+            if tmpdir:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+            if orig_width * orig_height > MAX_IMAGE_PIXELS or not orig_width:
+                # Not a decodable image (or a decompression bomb): do not forward the raw bytes
+                return False, "Not a usable image", ""
             tmpdir = tempfile.mkdtemp(prefix="image_orig_")
-            
             cached_path = os.path.join(tmpdir, f"image.{ext_format.lower()}")
             with open(cached_path, "wb") as f:
                 f.write(img_bytes)
@@ -1960,6 +2012,8 @@ def _download_and_compress_image(url: str, chat_id: int) -> tuple[bool, str, str
             
     except Exception as e:
         logger.error(f"Failed to download/compress image {url}: {e}")
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
         return False, str(e), ""
 
 
@@ -1984,6 +2038,20 @@ def _send_image_to_chat(bot, accid, chat_id: int, image_path: str, compress_info
         
     except Exception as e:
         logger.error(f"Failed to send image to chat: {e}")
+    finally:
+        # The core copied the file when the message was sent; do not leave it in /tmp
+        parent = os.path.dirname(image_path)
+        if os.path.basename(parent).startswith(("image_webp_", "image_orig_")):
+            shutil.rmtree(parent, ignore_errors=True)
+
+
+def _do_direct_image(bot, accid, chat_id: int, url: str):
+    """Worker: download, compress and send a directly linked image (never on the event thread)."""
+    success, result_path, compress_info = _download_and_compress_image(url, chat_id)
+    if success:
+        _send_image_to_chat(bot, accid, chat_id, result_path, compress_info, url)
+    else:
+        logger.warning(f"Failed to download/compress image {url}: {result_path}")
 
 
 def _is_safe_file(filename: str, content_type: str) -> bool:
@@ -2093,6 +2161,19 @@ def _detect_and_get_file_info(url: str) -> tuple[bool, str, int]:
         
     return False, "", 0
 
+_CAPTION_UNSAFE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+
+def _caption_text(text, limit: int = 200) -> str:
+    """Text taken from a web page, made safe for a chat caption: [ and ] become ( and ) so it
+    cannot end a link label, no line breaks or bidi controls, one line of at most `limit` characters."""
+    cleaned = _CAPTION_UNSAFE.sub(" ", str(text or "")).replace("[", "(").replace("]", ")")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit - 1].rstrip() + "…"
+    return cleaned
+
+
 def _clean_filename(filename: str) -> str:
     cleaned = re.sub(r'[^a-zA-Z0-9._-]', '_', filename)
     cleaned = cleaned.strip('_')
@@ -2110,7 +2191,8 @@ def _download_file(url: str, output_path: str) -> tuple[bool, str]:
     for ua in [STANDARD_USER_AGENT, NON_MOZILLA_USER_AGENT]:
         try:
             req = urllib.request.Request(url, headers={'User-Agent': ua})
-            response = _urlopen(req, timeout=15)
+            with netsafe.limits(header=30, total=DOWNLOAD_DEADLINE + 30):
+                response = _urlopen(req, timeout=15)
             break
         except Exception as e:
             logger.warning(f"Download attempt failed for {url} with UA: {e}")
@@ -2127,16 +2209,15 @@ def _download_file(url: str, output_path: str) -> tuple[bool, str]:
             except ValueError:
                 pass
                 
-        downloaded = 0
-        with open(output_path, 'wb') as f:
-            while True:
-                chunk = response.read(64 * 1024)
-                if not chunk:
-                    break
-                downloaded += len(chunk)
-                if downloaded > max_size:
-                    return False, f"File size exceeds the 50 MB limit."
-                f.write(chunk)
+        download_deadline = _deadline(DOWNLOAD_DEADLINE)
+        try:
+            with open(output_path, 'wb') as f:
+                for chunk in netsafe.iter_chunks(response, max_size, download_deadline):
+                    f.write(chunk)
+        except netsafe.ResponseTooLarge:
+            return False, "File size exceeds the 50 MB limit."
+        except netsafe.DeadlineExceeded:
+            return False, "The download took too long."
                 
         return True, ""
     except Exception as e:
@@ -2148,16 +2229,18 @@ def _download_file(url: str, output_path: str) -> tuple[bool, str]:
         except:
             pass
 
-def _is_valid_image_url(image_url: str | None) -> bool:
+def _is_valid_image_url(image_url: str | None, resolve: bool = False) -> bool:
     """
     Checks if an image URL is a valid, downloadable public HTTP/HTTPS URL.
     Rejects:
       - None, empty, or non-string values
       - Non-HTTP/HTTPS schemes (blob:, data:, javascript:, file:, about:, etc.)
       - URLs without a valid hostname
-      - Localhost, loopback, private, reserved, or internal hosts/IPs
-        (unless matching explicitly configured OGINSTAGRAM_HOST)
+      - Localhost, loopback, private, CGNAT, reserved, or internal hosts/IPs
+        (unless matching an explicitly configured OGINSTAGRAM_HOST)
+      - With resolve=True also names that resolve to such addresses or do not resolve
       - SVG vector images
+    Without resolve there is no DNS lookup; the download itself is pinned to a validated address.
     """
     if not image_url or not isinstance(image_url, str):
         return False
@@ -2172,56 +2255,17 @@ def _is_valid_image_url(image_url: str | None) -> bool:
         parsed = urllib.parse.urlparse(url_clean)
         if parsed.scheme.lower() not in ("http", "https"):
             return False
-
         host = parsed.hostname
         if not host:
             return False
-
-        host = host.lower()
-
-        # Allow explicitly configured OGINSTAGRAM_HOST (e.g. internal docker container)
-        is_configured_og = False
-        if OGINSTAGRAM_HOST:
-            og_host = OGINSTAGRAM_HOST.lower()
-            if "://" in og_host:
-                og_host = og_host.split("://", 1)[1]
-            og_host = og_host.split("/")[0].split(":")[0]
-            if og_host and (host == og_host or host.endswith("." + og_host)):
-                is_configured_og = True
-
-        if not is_configured_og:
-            if host in ("localhost", "0.0.0.0"):
-                return False
-
-            local_suffixes = (".local", ".lan", ".home", ".internal", ".onion", ".test", ".invalid", ".localhost")
-            if host.endswith(local_suffixes):
-                return False
-
+        _ = parsed.port
+        if netsafe.static_host_blocked(host, block_example=False):
+            return False
+        if resolve:
             try:
-                ip_str = host.strip("[]")
-                ip = ipaddress.ip_address(ip_str)
-                if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-                    ip = ip.ipv4_mapped
-                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-                    return False
-            except ValueError:
-                # Not an IP address
-                pass
-
-            # DNS resolution check (prevent DNS rebinding to internal/private IPs)
-            try:
-                ascii_host = host.encode("idna").decode("ascii")
-                addr_info = socket.getaddrinfo(ascii_host, None, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM)
-                for _, _, _, _, sockaddr in addr_info:
-                    resolved_ip_str = sockaddr[0]
-                    resolved_ip = ipaddress.ip_address(resolved_ip_str)
-                    if isinstance(resolved_ip, ipaddress.IPv6Address) and resolved_ip.ipv4_mapped:
-                        resolved_ip = resolved_ip.ipv4_mapped
-                    if (resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_link_local or
-                            resolved_ip.is_reserved or resolved_ip.is_multicast or resolved_ip.is_unspecified):
-                        return False
-            except (socket.gaierror, socket.herror, UnicodeError, OSError):
-                pass
+                netsafe.resolve_public(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
+            except netsafe.BlockedAddressError:
+                return False
 
         # Reject SVG images
         path = urllib.parse.unquote(parsed.path).lower()
@@ -2283,9 +2327,7 @@ def _decode_html(html_bytes: bytes, response_headers=None) -> str:
 def compress_image(image_bytes: bytes, max_width=800, quality=70) -> bytes:
     """Compresses an image to WebP, resizing if wider than max_width, preserving animation if present."""
     try:
-        from PIL import Image
-        import io
-        img = Image.open(io.BytesIO(image_bytes))
+        img = _open_image(image_bytes)
         out_io = io.BytesIO()
         _save_image_as_webp(img, out_io, max_dim=max_width, quality=quality)
         return out_io.getvalue()
@@ -2293,20 +2335,31 @@ def compress_image(image_bytes: bytes, max_width=800, quality=70) -> bytes:
         logger.warning(f"Failed to compress image: {e}")
         return image_bytes
 
-def _download_image_bytes(image_url: str) -> bytes | None:
-    """Downloads image bytes trying standard and fallback User-Agents."""
+def _download_image_bytes(image_url: str, deadline: float | None = None) -> bytes | None:
+    """Downloads image bytes (at most 10 MB, within a total deadline), trying fallback User-Agents."""
     if not _is_valid_image_url(image_url):
         logger.debug(f"Skipping invalid or non-fetchable image URL: {image_url}")
         return None
+    if deadline is None:
+        deadline = _deadline()
     is_bot_service = any(k in image_url.lower() for k in ("instagram", "kkclip", "vxinsta", "tiktok", "twitter", "x.com", "fxtwitter", "vxtwitter", "rapidcdn"))
     user_agents = [BOT_USER_AGENT, STANDARD_USER_AGENT, NON_MOZILLA_USER_AGENT] if is_bot_service else [STANDARD_USER_AGENT, BOT_USER_AGENT, NON_MOZILLA_USER_AGENT]
     for ua in user_agents:
+        if time.monotonic() >= deadline:
+            break
         try:
             req = urllib.request.Request(image_url, headers={'User-Agent': ua})
             with _urlopen(req, timeout=8) as response:
                 content_type = response.headers.get('Content-Type', '')
                 if 'image' in content_type.lower() or response.status == 200:
-                    return response.read()
+                    return _read_body(response, MAX_IMAGE_BYTES, deadline)
+        except urllib.error.HTTPError as e:
+            logger.debug(f"Failed to fetch image {image_url} with UA {ua}: {e}")
+            if 400 <= e.code < 500 and e.code != 403:
+                break  # 404, 410, 429, ...: another User-Agent will not help; do not hammer the host
+        except netsafe.ResponseTooLarge as e:
+            logger.debug(f"Image {image_url} too large: {e}")
+            break
         except Exception as e:
             logger.debug(f"Failed to fetch image {image_url} with UA {ua}: {e}")
     return None
@@ -2320,6 +2373,10 @@ def _inline_soup_images(soup, url: str):
     import base64
     import urllib.parse
 
+    fetched = 0
+    fetched_bytes = 0
+    results: dict[str, str | None] = {}
+    inline_deadline = _deadline(INLINE_IMAGES_DEADLINE)
     for img in list(soup.find_all('img')):
         # Support lazy loading placeholders by checking data-src
         img_src = img.get('src') or img.get('data-src')
@@ -2342,12 +2399,24 @@ def _inline_soup_images(soup, url: str):
             continue
         success = False
         try:
-            img_bytes = _download_image_bytes(absolute_img_url)
-            if img_bytes:
-                compressed = compress_image(img_bytes, max_width=800, quality=70)
-                mime_type = "image/webp" if compressed.startswith(b"RIFF") else "image/jpeg"
-                b64_str = base64.b64encode(compressed).decode('utf-8')
-                img['src'] = f"data:{mime_type};base64,{b64_str}"
+            if absolute_img_url in results:  # the same image twice: reuse the first result
+                data_uri = results[absolute_img_url]
+            elif (fetched >= MAX_INLINE_IMAGES or fetched_bytes >= MAX_INLINE_IMAGE_TOTAL
+                  or time.monotonic() >= inline_deadline):
+                data_uri = None  # budget used up: the rest of the images are dropped, not fetched
+            else:
+                fetched += 1
+                data_uri = None
+                img_bytes = _download_image_bytes(absolute_img_url, inline_deadline)
+                if img_bytes:
+                    fetched_bytes += len(img_bytes)
+                    compressed = compress_image(img_bytes, max_width=800, quality=70)
+                    mime_type = "image/webp" if compressed.startswith(b"RIFF") else "image/jpeg"
+                    b64_str = base64.b64encode(compressed).decode('utf-8')
+                    data_uri = f"data:{mime_type};base64,{b64_str}"
+                results[absolute_img_url] = data_uri
+            if data_uri:
+                img['src'] = data_uri
                 success = True
         except Exception as img_err:
             logger.warning(f"Could not inline/compress image {absolute_img_url}: {img_err}")
@@ -2360,11 +2429,27 @@ def _inline_soup_images(soup, url: str):
         else:
             img.decompose()
 
+_ACTIVE_TAGS = ("script", "iframe", "frame", "frameset", "object", "embed", "applet", "form", "base", "meta", "link", "noscript")
+
+
 def _process_soup_links(soup):
     """
     Finds all a tags in soup and sets target='_blank' and rel='noopener noreferrer'
     so external links open in system browser without triggering WebXDC CSP errors.
+    Also drops active content from the page body: script-like tags, on* event attributes
+    and javascript:/data: link targets (the reader template adds a CSP as a second layer).
     """
+    for tag in soup.find_all(_ACTIVE_TAGS):
+        tag.decompose()
+    for el in soup.find_all(True):
+        for attr in list(el.attrs):
+            name = attr.lower()
+            if name.startswith("on") or name in ("srcdoc", "formaction"):
+                del el.attrs[attr]
+            elif name in ("href", "src", "xlink:href", "action") and isinstance(el.attrs.get(attr), str):
+                val = re.sub(r"[\x00-\x20]+", "", el.attrs[attr]).lower()
+                if val.startswith(("javascript:", "vbscript:")) or (name == "href" and val.startswith("data:")):
+                    del el.attrs[attr]
     for a in soup.find_all('a', href=True):
         a['target'] = '_blank'
         a['rel'] = 'noopener noreferrer'
@@ -2379,15 +2464,18 @@ def _download_page_html(url: str) -> tuple[str | None, str | None]:
     
     html_str = None
     error_msg = None
+    deadline = _deadline(30)
     
     for ua in [STANDARD_USER_AGENT, NON_MOZILLA_USER_AGENT]:
+        if time.monotonic() >= deadline:
+            break
         try:
             req = urllib.request.Request(url, headers={'User-Agent': ua})
             with _urlopen(req, timeout=15) as response:
                 content_type = response.headers.get('Content-Type', '')
                 if 'text/html' not in content_type.lower():
                     continue
-                html_bytes = response.read()
+                html_bytes = _read_body(response, MAX_HTML_BYTES, deadline)
                 decoded = _decode_html(html_bytes, response.headers)
                 
                 # Check for Anubis
@@ -2401,6 +2489,9 @@ def _download_page_html(url: str) -> tuple[str | None, str | None]:
                 break
         except urllib.error.HTTPError as e:
             error_msg = f"HTTP Error {e.code}: {e.reason}"
+        except netsafe.ResponseTooLarge:
+            error_msg = "The page is too large"
+            break  # another User-Agent gets the same page
         except Exception as e:
             error_msg = str(e)
             
@@ -2411,6 +2502,7 @@ READABILITY_HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
     <title>{title}</title>
     <style>
         :root {{
@@ -2550,6 +2642,18 @@ READABILITY_HTML_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
+def _render_reader_html(title, url, domain, content, downloaded_at) -> str:
+    """Fill the reader template. Title, URL and domain come from the web page, so they are escaped."""
+    import html as _html
+    return READABILITY_HTML_TEMPLATE.format(
+        title=_html.escape(str(title or ""), quote=True),
+        url=_html.escape(str(url or ""), quote=True),
+        domain=_html.escape(str(domain or ""), quote=True),
+        content=content,
+        downloaded_at=downloaded_at,
+    )
+
+
 def _generate_readability_preview(url: str, output_path: str) -> tuple[bool, str]:
     """
     Generates a readability preview file at output_path.
@@ -2675,7 +2779,7 @@ def _generate_readability_preview(url: str, output_path: str) -> tuple[bool, str
         import datetime
         downloaded_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M GMT")
         domain = urllib.parse.urlparse(url).netloc or "webpage"
-        final_html = READABILITY_HTML_TEMPLATE.format(
+        final_html = _render_reader_html(
             title=title,
             url=url,
             domain=domain,
@@ -2805,73 +2909,273 @@ def _get_contact_fingerprint(bot, accid, contact_id, contact=None):
     """The contact's key fingerprint, or None; see dc_fingerprint. `contact` is unused, kept for callers."""
     return dc_fingerprint.get_contact_fingerprint(bot.rpc, accid, contact_id)
 
+_ADMIN_CACHE_TTL = 60.0
+_admin_cache: dict[int, tuple[float, bool]] = {}
+_admin_cache_lock = threading.Lock()
+
+
+def _forget_admin_cache():
+    """Call after the admin settings change (initadmin, set_admin)."""
+    with _admin_cache_lock:
+        _admin_cache.clear()
+
+
 def _is_dc_admin(bot, accid, contact_id) -> bool:
-    """Check if the given contact is the bot administrator (by email or fingerprint)."""
+    """Check if the given contact is the bot administrator.
+
+    With a stored admin fingerprint only the fingerprint counts, so a message that merely
+    claims the admin's address (another key) is not admin. The address alone is used only until
+    a fingerprint is stored; the first time the admin's key is seen it is then stored.
+    The answer is cached for a minute per contact: this runs for almost every message.
+    """
     if contact_id <= 9:  # System contacts are never admin
         return False
+    now = time.monotonic()
+    with _admin_cache_lock:
+        hit = _admin_cache.get(contact_id)
+        if hit and now - hit[0] < _ADMIN_CACHE_TTL:
+            return hit[1]
+    result = _is_dc_admin_uncached(bot, accid, contact_id)
+    with _admin_cache_lock:
+        if len(_admin_cache) > 2000:
+            _admin_cache.clear()
+        _admin_cache[contact_id] = (now, result)
+    return result
+
+
+def _is_dc_admin_uncached(bot, accid, contact_id) -> bool:
     try:
-        contact = bot.rpc.get_contact(accid, contact_id)
-        sender_email = contact.address
-        
-        # 1. Check fingerprint if available
-        c_fp = _get_contact_fingerprint(bot, accid, contact_id, contact=contact)
         admin_fp = database.get_admin_fingerprint()
         if admin_fp:
-            if c_fp:
-                if admin_fp.upper() in c_fp.upper().split(','):
-                    return True
-        
-        # 2. Fallback to email
+            c_fp = _get_contact_fingerprint(bot, accid, contact_id)
+            return bool(c_fp) and admin_fp.upper() in c_fp.upper().split(',')
+
+        # No fingerprint stored yet: fall back to the address, and pin the key now
         admin_email = database.get_config("admin_dc_email")
-        if admin_email and sender_email and admin_email.lower().strip() == sender_email.lower().strip():
-            # Auto-upgrade: if fingerprint became available after initial /initadmin, save it now!
-            if not admin_fp and c_fp:
+        if not admin_email:
+            return False
+        contact = bot.rpc.get_contact(accid, contact_id)
+        sender_email = contact.address
+        if sender_email and admin_email.lower().strip() == sender_email.lower().strip():
+            c_fp = _get_contact_fingerprint(bot, accid, contact_id, contact=contact)
+            if c_fp:
                 first_fp = c_fp.split(',')[0]
                 database.set_admin_fingerprint(first_fp)
                 logger.info(f"Automatically upgraded admin {admin_email} with fingerprint {first_fp[-8:]}")
             return True
-            
     except Exception as e:
         logger.error(f"Critical error in admin check: {e}")
     return False
 
 def _is_rate_limited(bot, accid, from_id) -> bool:
-    """Return True if the user is rate-limited, otherwise record request and return False."""
-    if _is_dc_admin(bot, accid, from_id):
-        return False
+    """Return True if the user is rate-limited, otherwise record request and return False.
+
+    The in-memory table is looked at first; the admin check (RPC, database) is only needed for
+    a user who would be limited.
+    """
     now = time.time()
     with _rate_limit_lock:
         last = _user_rate_limits.get(from_id, 0)
-        if now - last < RATE_LIMIT_SECONDS:
-            return True
-        _user_rate_limits[from_id] = now
-        if len(_user_rate_limits) > 1000:
-            cutoff = now - 3600
-            expired = [uid for uid, ts in _user_rate_limits.items() if ts < cutoff]
-            for uid in expired:
-                _user_rate_limits.pop(uid, None)
-    return False
+        limited = now - last < RATE_LIMIT_SECONDS
+        if not limited:
+            _user_rate_limits[from_id] = now
+            if len(_user_rate_limits) > 1000:
+                cutoff = now - 3600
+                expired = [uid for uid, ts in _user_rate_limits.items() if ts < cutoff]
+                for uid in expired:
+                    _user_rate_limits.pop(uid, None)
+    if limited and _is_dc_admin(bot, accid, from_id):
+        return False
+    return limited
 
-def _is_yt_bot_in_chat(bot, accid, chat_id) -> bool:
-    """Check if the YT Bot is present in the specified chat."""
-    try:
-        contacts = bot.rpc.get_chat_contacts(accid, chat_id)
-        if not contacts:
+
+# ── Work limits: concurrency, queue length, hourly budgets (audit finding 5) ──
+WEB_JOB_SLOTS = _env_int("WEB_JOB_SLOTS", 4, 1, 32)              # fetch/preview jobs running at once
+MONOLITH_SLOTS = _env_int("MONOLITH_SLOTS", 1, 1, 8)             # /archive and /previewjs at once
+JOB_QUEUE_LIMIT = _env_int("JOB_QUEUE_LIMIT", 24, 1, 1000)       # running + waiting jobs; more are refused
+JOB_WAIT_SECONDS = 300
+HEAVY_HOURLY_GLOBAL = _env_int("HEAVY_HOURLY_GLOBAL", 200, 1, 100000)   # /preview /archive /webxdc /download /keep, all chats
+HEAVY_HOURLY_CHAT = _env_int("HEAVY_HOURLY_CHAT", 40, 1, 100000)        # the same, per chat
+KEEP_HOURLY_LIMIT = _env_int("KEEP_HOURLY_LIMIT", 30, 1, 100000)        # archive.org / archive.today submissions per hour
+CACHE_MAX_BYTES = _env_int("CACHE_MAX_MB", 1024, 16, 1_000_000) * 1024 * 1024
+MIN_FREE_DISK_PERCENT = _env_int("MIN_FREE_DISK_PERCENT", 10, 0, 90)
+
+HEAVY_JOB_SLOTS = _env_int("HEAVY_JOB_SLOTS", 3, 1, 32)         # /preview /webxdc /download /keep /tldr /ai at once
+# Three pools, so that one kind of slow work cannot starve the others: automatic link previews
+# and direct images ("auto"), commands ("heavy"), and one monolith run at a time ("archive").
+_pools = {
+    "auto": threading.BoundedSemaphore(WEB_JOB_SLOTS),
+    "heavy": threading.BoundedSemaphore(HEAVY_JOB_SLOTS),
+    "archive": threading.BoundedSemaphore(MONOLITH_SLOTS),
+}
+_pool_pending = {"auto": 0, "heavy": 0, "archive": 0}
+_jobs_lock = threading.Lock()
+_job_ctx = threading.local()
+_heavy_log: dict[str, collections.deque] = {}
+_heavy_lock = threading.Lock()
+
+
+def _current_user_id():
+    return getattr(_job_ctx, "user_id", None)
+
+
+def _hourly_budget_ok(key: str, limit: int, now: float | None = None) -> bool:
+    """Sliding one-hour window for one key; records the use when it is allowed."""
+    return _hourly_budgets_ok([(key, limit)], now)
+
+
+def _hourly_budgets_ok(keys_limits, now: float | None = None) -> bool:
+    """Sliding one-hour windows: allowed only if every key has room, and then recorded in all of them
+    (a refusal by one budget does not use up the others)."""
+    now = time.time() if now is None else now
+    with _heavy_lock:
+        windows = []
+        for key, limit in keys_limits:
+            dq = _heavy_log.setdefault(key, collections.deque())
+            while dq and dq[0] < now - 3600:
+                dq.popleft()
+            if len(dq) >= limit:
+                return False
+            windows.append(dq)
+        for dq in windows:
+            dq.append(now)
+        if len(_heavy_log) > 2000:
+            for k in [k for k, v in _heavy_log.items() if not v or v[-1] < now - 3600]:
+                _heavy_log.pop(k, None)
+        return True
+
+
+def _start_job(target, args=(), user_id=None, chat_id=None, heavy: bool = False, pool: str | None = None) -> bool:
+    """Run target(*args) on a worker thread, within the global limits. False means refused.
+
+    Each pool runs a fixed number of jobs at once; running plus waiting jobs per pool are capped at
+    JOB_QUEUE_LIMIT (a flood is refused, not queued without end); `heavy` jobs also count against
+    an hourly budget for all chats and for their chat. Default pool: "heavy" for heavy jobs, else "auto".
+    """
+    pool = pool or ("heavy" if heavy else "auto")
+    if heavy:
+        budgets = [("heavy:*", HEAVY_HOURLY_GLOBAL)]
+        if chat_id is not None:
+            budgets.append((f"heavy:{chat_id}", HEAVY_HOURLY_CHAT))
+        if not _hourly_budgets_ok(budgets):
             return False
-        for contact_id in contacts:
-            if contact_id <= 9:  # Skip system contacts
-                continue
-            contact = bot.rpc.get_contact(accid, contact_id)
+    with _jobs_lock:
+        if _pool_pending[pool] >= JOB_QUEUE_LIMIT:
+            return False
+        _pool_pending[pool] += 1
+    slots = _pools[pool]
+
+    def run():
+        try:
+            if not slots.acquire(timeout=JOB_WAIT_SECONDS):
+                logger.warning(f"Job dropped: waited too long for a free {pool} slot")
+                return
+            try:
+                _job_ctx.user_id = user_id
+                target(*args)
+            except Exception as e:
+                logger.error(f"Job {getattr(target, '__name__', target)} failed: {e}")
+            finally:
+                _job_ctx.user_id = None
+                slots.release()
+        finally:
+            with _jobs_lock:
+                _pool_pending[pool] -= 1
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+def _start_job_or_react(bot, accid, msg_id, target, args=(), user_id=None, chat_id=None, heavy: bool = False, pool: str | None = None) -> bool:
+    ok = _start_job(target, args, user_id=user_id, chat_id=chat_id, heavy=heavy, pool=pool)
+    if not ok:
+        logger.warning(f"Job {getattr(target, '__name__', target)} refused (queue full or hourly budget used)")
+        if msg_id:
+            _react(bot, accid, msg_id, "⏱")
+    return ok
+
+
+def _cache_dir_bytes() -> int:
+    total = 0
+    try:
+        with os.scandir(CACHE_DIR) as it:
+            for e in it:
+                try:
+                    if e.is_file(follow_symlinks=False):
+                        total += e.stat(follow_symlinks=False).st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _disk_has_room(extra_bytes: int = 0) -> bool:
+    """False when the cache is over its size cap or the disk is nearly full."""
+    if _cache_dir_bytes() + extra_bytes > CACHE_MAX_BYTES:
+        return False
+    if MIN_FREE_DISK_PERCENT:
+        try:
+            du = shutil.disk_usage(CACHE_DIR)
+            if (du.free - extra_bytes) * 100 < du.total * MIN_FREE_DISK_PERCENT:
+                return False
+        except OSError:
+            pass
+    return True
+
+
+# Chats that contain the YouTube bot or the Telegram bridge: members are read once per 10 minutes
+_CHAT_BOTS_TTL = 600.0
+_chat_bots_cache: dict[int, tuple[float, tuple[bool, bool]]] = {}
+_chat_bots_lock = threading.Lock()
+_rpc_contact_calls = 0  # counter used by the load tests
+
+
+def _chat_helper_bots(bot, accid, chat_id) -> tuple[bool, bool]:
+    """(YT bot present, TG bridge present) for a chat, cached; one RPC for the member list and one for all members."""
+    now = time.monotonic()
+    with _chat_bots_lock:
+        hit = _chat_bots_cache.get(chat_id)
+        if hit and now - hit[0] < _CHAT_BOTS_TTL:
+            return hit[1]
+    yt = tg = False
+    try:
+        ids = [c for c in (bot.rpc.get_chat_contacts(accid, chat_id) or []) if c > 9]
+        contacts = []
+        if ids:
+            try:
+                by_id = bot.rpc.get_contacts_by_ids(accid, ids)
+                contacts = list(by_id.values()) if isinstance(by_id, dict) else list(by_id)
+            except Exception:
+                contacts = [bot.rpc.get_contact(accid, c) for c in ids]  # older core: one call per member
+        for contact in contacts:
             display_name = getattr(contact, "display_name", "") or getattr(contact, "displayname", "")
             if not display_name and hasattr(contact, "get"):
                 display_name = contact.get("display_name") or contact.get("displayname") or ""
-            
-            display_name_str = str(display_name).lower()
-            if "yt bot" in display_name_str or "youtube bot" in display_name_str:
-                return True
+            name = str(display_name).lower()
+            yt = yt or "yt bot" in name or "youtube bot" in name
+            tg = tg or "tg bridge" in name or "telegram bridge" in name
     except Exception as e:
-        logger.warning(f"Error checking if YT Bot is in chat: {e}")
-    return False
+        logger.warning(f"Error reading members of chat {chat_id}: {e}")
+        return False, False  # not cached: try again on the next message
+    with _chat_bots_lock:
+        if len(_chat_bots_cache) > 2000:
+            _chat_bots_cache.clear()
+        _chat_bots_cache[chat_id] = (now, (yt, tg))
+    return yt, tg
+
+
+def _forget_chat_bots(chat_id=None):
+    with _chat_bots_lock:
+        if chat_id is None:
+            _chat_bots_cache.clear()
+        else:
+            _chat_bots_cache.pop(chat_id, None)
+
+
+def _is_yt_bot_in_chat(bot, accid, chat_id) -> bool:
+    """Check if the YT bot is present in the specified chat (cached, see _chat_helper_bots)."""
+    return _chat_helper_bots(bot, accid, chat_id)[0]
 
 def _is_handled_by_yt_bot(url: str) -> bool:
     """Return True if the URL is of a media type handled by YT Bot."""
@@ -2895,25 +3199,8 @@ def _is_handled_by_yt_bot(url: str) -> bool:
     return False
 
 def _is_tg_bridge_in_chat(bot, accid, chat_id) -> bool:
-    """Check if the Telegram Bridge bot is present in the specified chat."""
-    try:
-        contacts = bot.rpc.get_chat_contacts(accid, chat_id)
-        if not contacts:
-            return False
-        for contact_id in contacts:
-            if contact_id <= 9:  # Skip system contacts
-                continue
-            contact = bot.rpc.get_contact(accid, contact_id)
-            display_name = getattr(contact, "display_name", "") or getattr(contact, "displayname", "")
-            if not display_name and hasattr(contact, "get"):
-                display_name = contact.get("display_name") or contact.get("displayname") or ""
-            
-            display_name_str = str(display_name).lower()
-            if "tg bridge" in display_name_str or "telegram bridge" in display_name_str:
-                return True
-    except Exception as e:
-        logger.warning(f"Error checking if TG Bridge is in chat: {e}")
-    return False
+    """Check if the TG bot is present in the specified chat (cached, see _chat_helper_bots)."""
+    return _chat_helper_bots(bot, accid, chat_id)[1]
 
 def _is_telegram_post_url(url: str) -> bool:
     """Return True if the URL points to a specific Telegram channel post."""
@@ -2999,8 +3286,11 @@ def _extract_title(filepath: str) -> str | None:
         logger.warning(f"Error reading title from file: {e}")
     return None
 
-def _safe_filename(domain: str, with_js: bool) -> str:
-    """Generate a safe, filesystem-friendly filename using domain and timestamp."""
+def _safe_filename(domain: str, with_js: bool, key: str = "") -> str:
+    """Generate a safe, filesystem-friendly filename using domain, timestamp and a key.
+
+    The key (URL hash and mode) keeps two different pages of one domain made in the same
+    second from sharing a file, which would serve the wrong article from the cache."""
     # Replace dots and non-alphanumeric characters with underscores
     clean_domain = re.sub(r'[^a-zA-Z0-9-]', "_", domain)
     clean_domain = clean_domain.strip('_')
@@ -3009,7 +3299,9 @@ def _safe_filename(domain: str, with_js: bool) -> str:
         
     js_suffix = "_js" if with_js else ""
     timestamp = int(time.time())
-    return f"webpreview_{clean_domain}{js_suffix}_{timestamp}.html"
+    key = re.sub(r"[^a-zA-Z0-9]", "", key)[:24]
+    key_part = f"_{key}" if key else ""
+    return f"webpreview_{clean_domain}{js_suffix}_{timestamp}{key_part}.html"
 
 def _format_size(size_bytes: int) -> str:
     if size_bytes < 1024 * 1024:
@@ -3029,7 +3321,7 @@ def _make_square_icon(image_source_path: str | None, max_dim: int = 128, fmt: st
     try:
         from PIL import Image
         import io
-        with Image.open(image_source_path) as img:
+        with _open_image(image_source_path) as img:
             ext = "jpg" if fmt == "JPEG" else "png"
             if fmt == "JPEG":
                 img = img.convert("RGB")
@@ -3100,31 +3392,49 @@ def _package_webxdc(html_filepath: str, xdc_filepath: str, title: str, source_ur
         return False
 
 
-async def _run_monolith_process(cmd: list, url: str | None = None) -> tuple[int | None, str]:
-    """Execute monolith process with timeout."""
-    env = os.environ.copy()
-    if url:
-        try:
-            parsed = urllib.parse.urlparse(url)
-            domain = parsed.netloc.lower()
-            if ":" in domain:
-                domain = domain.split(":")[0]
-        except Exception:
-            domain = ""
+MONOLITH_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR")
 
-        if domain == "r.jina.ai":
-            if JINA_PROXY_URL:
-                env["http_proxy"] = JINA_PROXY_URL
-                env["https_proxy"] = JINA_PROXY_URL
-                env["HTTP_PROXY"] = JINA_PROXY_URL
-                env["HTTPS_PROXY"] = JINA_PROXY_URL
-                logger.info(f"Routing monolith subprocess for Jina URL {url} through Jina proxy: {redact_url(JINA_PROXY_URL)}")
-        elif _should_use_proxy(url):
-            env["http_proxy"] = PROXY_URL
-            env["https_proxy"] = PROXY_URL
-            env["HTTP_PROXY"] = PROXY_URL
-            env["HTTPS_PROXY"] = PROXY_URL
-            logger.info(f"Routing monolith subprocess for {url} through proxy: {redact_url(PROXY_URL)}")
+
+def _monolith_upstream_proxy(url: str | None) -> str | None:
+    """Proxy the local filtering proxy should chain to for this top-level URL (kept from before)."""
+    if not url:
+        return None
+    try:
+        domain = urllib.parse.urlparse(url).netloc.lower().split(":")[0]
+    except Exception:
+        domain = ""
+    if domain == "r.jina.ai":
+        return JINA_PROXY_URL or None
+    if _should_use_proxy(url):
+        return PROXY_URL or None
+    return None
+
+
+def _monolith_env(proxy_url: str) -> dict:
+    """Minimal environment for monolith: no API keys, and every request goes through the filtering proxy."""
+    env = {k: os.environ[k] for k in MONOLITH_ENV_KEYS if k in os.environ}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        env[k] = proxy_url
+    env["no_proxy"] = env["NO_PROXY"] = ""
+    return env
+
+
+async def _run_monolith_process(cmd: list, url: str | None = None) -> tuple[int | None, str]:
+    """Execute monolith with a timeout, behind a local proxy that refuses private destinations.
+
+    monolith fetches every asset and follows every redirect itself, so the destination checks
+    happen in the proxy (resolve once, validate, connect to the validated address). PROXY_URL and
+    the other credentials never enter its environment: the proxy chains to the upstream proxy.
+    """
+    upstream = _monolith_upstream_proxy(url)
+    if upstream:
+        logger.info(f"Routing monolith subprocess for {url} through proxy: {redact_url(upstream)}")
+    with netsafe.SafeProxy(upstream=upstream) as proxy:
+        return await _run_monolith_subprocess(cmd, _monolith_env(proxy.url))
+
+
+async def _run_monolith_subprocess(cmd: list, env: dict) -> tuple[int | None, str]:
     proc: asyncio.subprocess.Process | None = None
     returncode: int = -99  # Default return code for exception
     try:
@@ -3353,7 +3663,7 @@ def _notify_jina_balance(balance: int | float | None = None):
 
 def _check_jina_balance():
     """Check balance on Reader requests, at most once an hour, including failures."""
-    global _jina_balance_last_check
+    global _jina_balance_last_check, _jina_balance_value
     if not JINA_API_KEY or dc_bot_instance is None or dc_accid is None:
         return
     if not _jina_balance_check_lock.acquire(blocking=False):
@@ -3369,6 +3679,8 @@ def _check_jina_balance():
         with _urlopen(req, timeout=10) as response:
             data = json.loads(response.read(64 * 1024).decode("utf-8"))
         balance = data["wallet"]["total_balance"]
+        if isinstance(balance, (int, float)) and not isinstance(balance, bool):
+            _jina_balance_value = int(balance)
         if isinstance(balance, (int, float)) and not isinstance(balance, bool) and balance < JINA_LOW_BALANCE_THRESHOLD:
             _notify_jina_balance(balance)
     except Exception as e:
@@ -3378,18 +3690,64 @@ def _check_jina_balance():
         _jina_balance_check_lock.release()
 
 
+def _jina_budget_ok() -> bool:
+    """False when today's Jina calls (all users, or the current user) reached their limit."""
+    try:
+        if JINA_DAILY_LIMIT and database.count_api_calls_since("jina", 86400) >= JINA_DAILY_LIMIT:
+            return False
+        user = _current_user_id()
+        if JINA_USER_DAILY_LIMIT and user is not None and database.count_api_calls_since(f"jina:{user}", 86400) >= JINA_USER_DAILY_LIMIT:
+            return False
+    except Exception as e:
+        logger.warning(f"Jina budget check failed: {e}")
+    return True
+
+
+LOCAL_EXTRACT_MIN_CHARS = 200
+
+
+def _extract_locally(url: str) -> tuple[str | None, str | None]:
+    """Fetch the page ourselves (through PROXY_URL for proxied domains, with the usual address checks,
+    byte caps and deadlines) and extract title and text with readability. (None, None) if that fails or
+    the text is too short (JS-rendered page)."""
+    try:
+        html_str, _err = _download_page_html(url)
+        if not html_str:
+            return None, None
+        doc = Document(html_str)
+        title = (doc.short_title() or doc.title() or "").strip()
+        text = BeautifulSoup(doc.summary(), BS_PARSER).get_text(separator="\n", strip=True)
+        if len(text) < LOCAL_EXTRACT_MIN_CHARS:
+            return None, None
+        return title or None, text
+    except Exception as e:
+        logger.warning(f"Local extraction failed for {redact_url(url)}: {e}")
+        return None, None
+
+
 def _fetch_from_jina(url: str, return_html: bool = False) -> tuple[str | None, str | None, str | None, str | None]:
     """
     Queries Jina AI Reader to fetch the page metadata and content.
     Returns (title, image_url, content_str, warning).
     If return_html is True, content_str is the raw HTML and other values are None.
     """
+    proxied = _should_use_proxy(url)
+    if proxied and not JINA_CRAWL_PROXY_URL:
+        # The page needs the RU proxy and Jina has no proxy of its own to use: do not ask Jina (it would
+        # fetch from its own address, usually blocked, and spend budget) and never hand PROXY_URL over.
+        logger.info(f"Not calling Jina for proxied domain {redact_url(url)}: JINA_CRAWL_PROXY_URL is not set")
+        return None, None, None, None
+    if not _jina_budget_ok():
+        logger.warning(f"Jina budget used up, not fetching {url}")
+        return None, None, None, None
     # In the background: a slow balance API must not delay the reply.
     threading.Thread(target=_check_jina_balance, name="jina-balance", daemon=True).start()
     jina_url = f"https://r.jina.ai/{url}"
     try:
         logger.info(f"Querying Jina AI Reader for URL: {url} (return_html={return_html})")
         database.log_api_call("jina")
+        if _current_user_id() is not None:
+            database.log_api_call(f"jina:{_current_user_id()}")
         headers = {
             'User-Agent': 'curl/7.88.1'
         }
@@ -3404,11 +3762,11 @@ def _fetch_from_jina(url: str, return_html: bool = False) -> tuple[str | None, s
         )
         if JINA_API_KEY:
             req.add_header('Authorization', f'Bearer {JINA_API_KEY}')
-        if _should_use_proxy(url):
-            logger.info(f"Adding X-Proxy-Url header for Jina crawl request to {url}: {redact_url(PROXY_URL)}")
-            req.add_header('X-Proxy-Url', PROXY_URL)
+        if JINA_CRAWL_PROXY_URL and _should_use_proxy(url):
+            logger.info(f"Adding X-Proxy-Url header for Jina crawl request to {url}: {redact_url(JINA_CRAWL_PROXY_URL)}")
+            req.add_header('X-Proxy-Url', JINA_CRAWL_PROXY_URL)
         with _urlopen(req, timeout=15) as response:
-            text_bytes = response.read(1024 * 1024) # Read up to 1MB of content
+            text_bytes = _read_body(response, 1024 * 1024, strict=False)  # up to 1 MB of content
             text = _decode_html(text_bytes, response.headers)
             if return_html:
                 return None, None, text, None
@@ -3599,7 +3957,7 @@ def _fetch_telegram_og_data(url: str) -> tuple[str | None, str | None, str | Non
             headers={"User-Agent": STANDARD_USER_AGENT}
         )
         with _urlopen(req, timeout=8) as response:
-            html = response.read(512 * 1024).decode("utf-8", errors="replace")
+            html = _read_body(response, MAX_PROBE_BYTES, strict=False).decode("utf-8", errors="replace")
 
         soup = BeautifulSoup(html, BS_PARSER)
         post_attr = f"{channel}/{post_id}".lower()
@@ -3757,7 +4115,7 @@ def _fetch_instagram_og_data(url: str) -> tuple[str | None, str | None, str | No
                             author = "Instagram"
                         return author, image_url, f"# {author}\n\n![Media]({image_url})"
 
-                    html_bytes = response.read(512 * 1024)
+                    html_bytes = _read_body(response, MAX_PROBE_BYTES, strict=False)
                     html_content = _decode_html(html_bytes, response.headers)
             except Exception as host_err:
                 logger.warning(f"Fetch failed for Instagram host {host}: {host_err}")
@@ -3997,7 +4355,7 @@ def _render_map_image(spec: str, urlhash: str) -> str | None:
                 try:
                     req = urllib.request.Request(tile_url, headers={"User-Agent": OSM_USER_AGENT})
                     with _urlopen(req, timeout=8) as resp:
-                        tile = Image.open(io.BytesIO(resp.read(512 * 1024))).convert("RGB")
+                        tile = _open_image(_read_body(resp, 512 * 1024, _deadline(8))).convert("RGB")
                     canvas.paste(tile, ((tx - tx0) * 256, (ty - ty0) * 256))
                     got_tile = True
                 except Exception as e:
@@ -4127,7 +4485,7 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
             content_type = response.headers.get('Content-Type', '')
             if 'text/html' in content_type.lower():
                 # Read first 512KB
-                html_bytes = response.read(512 * 1024)
+                html_bytes = _read_body(response, MAX_PROBE_BYTES, strict=False)
                 html_head = _decode_html(html_bytes, response.headers)
     except urllib.error.HTTPError as e:
         logger.warning(f"Standard fetch failed/blocked for {url} in OG parse: HTTP Error {e.code}: {e.reason}. Trying non-Mozilla User-Agent fallback...")
@@ -4152,7 +4510,7 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
                 content_type = response.headers.get('Content-Type', '')
                 if 'text/html' in content_type.lower():
                     # Read first 512KB
-                    html_bytes = response.read(512 * 1024)
+                    html_bytes = _read_body(response, MAX_PROBE_BYTES, strict=False)
                     html_head = _decode_html(html_bytes, response.headers)
                 # Succeeded, clear any recorded hard failure code
                 hard_failure_code = None
@@ -4176,8 +4534,20 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
 
     # If standard fetch was blocked/failed OR we got a fallback title OR we have no preview image, try Jina
     warning = None
-    if is_fallback_title or not image_url or hard_failure_code is not None:
-        logger.info(f"Standard OG parse didn't get complete title/image for {url}. Trying Jina.ai fallback...")
+    # (a missing preview image alone does not call Jina: it is paid per token)
+    local_done = False
+    jina_markdown = None
+    if (is_fallback_title or hard_failure_code is not None) and _should_use_proxy(url):
+        # Proxied domain: extract locally first, so no Jina call is made and no proxy credentials go anywhere
+        local_title, local_text = _extract_locally(url)
+        if local_text:
+            local_done = True
+            if local_title and (is_fallback_title or hard_failure_code is not None):
+                title = local_title
+            jina_markdown = local_text
+            hard_failure_code = None
+    if not local_done and (is_fallback_title or hard_failure_code is not None):
+        logger.info(f"Standard OG parse didn't get a title for {url}. Trying Jina.ai fallback...")
         jina_title, jina_image, jina_markdown, jina_warning = _fetch_from_jina(url)
         if jina_title and jina_title.strip():
             title = jina_title
@@ -4197,7 +4567,8 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
 
     if is_invidious:
         try:
-            database.set_config(f"invidious_domain_{domain}", "1")
+            if not database.add_invidious_domain(domain):
+                logger.warning(f"Not saving Invidious domain {domain}: too many already registered")
         except Exception as db_err:
             logger.warning(f"Failed to save Invidious domain {domain} to config: {db_err}")
 
@@ -4309,7 +4680,10 @@ def _download_cached_image(image_url: str, urlhash: str) -> str | None:
 
     response_data = None
     content_type = ""
+    deadline = _deadline()
     for ua in user_agents:
+        if time.monotonic() >= deadline:
+            break
         try:
             req = urllib.request.Request(
                 image_url, 
@@ -4321,7 +4695,7 @@ def _download_cached_image(image_url: str, urlhash: str) -> str | None:
                     logger.info(f"Skipping SVG content-type as preview: {image_url}")
                     return None
                 if 'image' in ct.lower():
-                    data = response.read()
+                    data = _read_body(response, MAX_IMAGE_BYTES, deadline)
                     if data:
                         response_data = data
                         content_type = ct
@@ -4338,7 +4712,7 @@ def _download_cached_image(image_url: str, urlhash: str) -> str | None:
         import io
         from PIL import Image
         
-        img = Image.open(io.BytesIO(response_data))
+        img = _open_image(response_data)
         width, height = img.size
         
         cached_filename = f"og_{urlhash}.webp"
@@ -4392,6 +4766,8 @@ def _format_group_link_caption(
     jina_markdown: str | None = None,
 ) -> str:
     """Format caption for group/chat link preview card."""
+    title = _caption_text(title)
+    warning = _caption_text(warning, 300) if warning else warning
     if _is_instagram_url(url):
         # Format Instagram preview: description (if present) before author source link, no action buttons
         parts = []
@@ -4480,6 +4856,7 @@ def _do_group_link_preview(bot, accid, chat_id, from_id, url: str):
         
         is_file, filename, size = _detect_and_get_file_info(url)
         if is_file:
+            filename = _caption_text(filename, 120)
             if size > 0:
                 title = f"{filename} ({_format_size(size)})"
             else:
@@ -4585,6 +4962,7 @@ def _do_download(bot, accid, chat_id, req_msg_id, from_id, url: str):
         if time.time() - created_at < CACHE_MAX_AGE:
             is_fresh_og = True
 
+    size = 0
     filename = ""
     if is_fresh_og:
         title = cached_og.get("title", "")
@@ -4606,6 +4984,12 @@ def _do_download(bot, accid, chat_id, req_msg_id, from_id, url: str):
         if not filename:
             filename = "downloaded_file"
         
+    if not _disk_has_room(size if isinstance(size, int) else 0):
+        logger.warning(f"Refusing download of {url}: cache is over its size cap or the disk is nearly full")
+        _react(bot, accid, req_msg_id, "❌")
+        _send(bot, accid, chat_id, "❌ Failed to download file.\nReason: The bot's storage is full right now. Please try again later.")
+        return
+
     tmpdir = tempfile.mkdtemp(prefix="webdownload_")
     temp_filepath = os.path.join(tmpdir, _clean_filename(filename))
     
@@ -4619,6 +5003,8 @@ def _do_download(bot, accid, chat_id, req_msg_id, from_id, url: str):
         
     try:
         filesize = os.path.getsize(temp_filepath)
+        if not _disk_has_room(filesize):
+            raise RuntimeError("cache full")
         safe_fname = f"dl_{urlhash}_{_clean_filename(filename)}"
         cache_path = os.path.join(CACHE_DIR, safe_fname)
         
@@ -4664,6 +5050,32 @@ def _get_og_image_filepath(urlhash: str, cached_og: dict | None) -> str | None:
             database.add_cached_og(urlhash, title, downloaded, warning, jina_md)
             return downloaded
     return None
+
+MAX_MONOLITH_OUTPUT_BYTES = 50 * 1024 * 1024
+
+
+def _run_monolith_job(url: str, output_path: str) -> tuple[int | None, str]:
+    """Run monolith for /archive (with one retry for Anubis pages) from a worker thread."""
+    def run(user_agent):
+        cmd = ["monolith", "-e", "-t", "60", "-u", user_agent, url, "-o", output_path]
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            return loop.run_until_complete(_run_monolith_process(cmd, url))
+        finally:
+            loop.close()
+
+    code, err = run(STANDARD_USER_AGENT)
+    # Self-healing retry for Anubis block
+    if code == 0 and os.path.exists(output_path) and _is_anubis_blocked(output_path):
+        logger.warning(f"Anubis challenge detected for {url}. Retrying with non-Mozilla user agent...")
+        try:
+            os.remove(output_path)
+        except Exception as remove_err:
+            logger.warning(f"Error removing Anubis-blocked output: {remove_err}")
+        code, err = run(NON_MOZILLA_USER_AGENT)
+    return code, err
+
 
 def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
     """Run preview/archive generation in background thread."""
@@ -4834,7 +5246,7 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
                 _process_soup_links(soup)
 
                 downloaded_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M GMT")
-                final_html = READABILITY_HTML_TEMPLATE.format(
+                final_html = _render_reader_html(
                     title=cached_og.get("title") or "Webpage Preview",
                     url=url,
                     domain=domain,
@@ -4862,43 +5274,22 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
             return
         title = res
     else:
-        # Monolith compilation
-        cmd = ["monolith", "-e", "-t", "60"]
-        # In archive mode, JS is enabled (no -j).
-        cmd.extend(["-u", STANDARD_USER_AGENT])
-        cmd.extend([url, "-o", output_path])
-
-        start_time = time.time()
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            code, err = loop.run_until_complete(_run_monolith_process(cmd, url))
-        finally:
-            loop.close()
-        
-        # Self-healing retry for Anubis block
-        if code == 0 and os.path.exists(output_path) and _is_anubis_blocked(output_path):
-            logger.warning(f"Anubis challenge detected for {url}. Retrying with non-Mozilla user agent...")
-            try:
-                os.remove(output_path)
-            except Exception as remove_err:
-                logger.warning(f"Error removing Anubis-blocked output: {remove_err}")
-                
-            cmd = ["monolith", "-e", "-t", "60"]
-            cmd.extend(["-u", NON_MOZILLA_USER_AGENT])
-            cmd.extend([url, "-o", output_path])
-            
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                code, err = loop.run_until_complete(_run_monolith_process(cmd, url))
-            finally:
-                loop.close()
+        # Monolith compilation: the "archive" pool runs one job at a time, each behind the filtering proxy
+        code, err = _run_monolith_job(url, output_path)
         
         if code != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
             logger.error(f"Monolith failed with code {code} for URL {url}. Error: {err}")
             _react(bot, accid, req_msg_id, "❌")
             _send(bot, accid, chat_id, f"❌ Failed to generate web archive.\nReason: {err or 'Empty or missing output file.'}")
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return
+
+        # Refuse oversized output before it is parsed and re-encoded
+        if os.path.getsize(output_path) > MAX_MONOLITH_OUTPUT_BYTES:
+            size_str = _format_size(os.path.getsize(output_path))
+            logger.warning(f"Rejecting monolith output for {url}: {size_str}")
+            _react(bot, accid, req_msg_id, "❌")
+            _send(bot, accid, chat_id, f"❌ Failed to generate web preview/archive.\nReason: The generated page size ({size_str}) exceeds the maximum delivery limit of 50 MB.")
             shutil.rmtree(tmpdir, ignore_errors=True)
             return
 
@@ -4919,7 +5310,7 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
     try:
         # 4. Extract clean filename and package
         if mode == "webxdc":
-            safe_fname = _safe_filename(domain, False).replace(".html", ".xdc")
+            safe_fname = _safe_filename(domain, False, f"{urlhash}webxdc").replace(".html", ".xdc")
             if not safe_fname.endswith(".xdc"):
                 safe_fname += ".xdc"
             cache_path = os.path.join(CACHE_DIR, safe_fname)
@@ -4927,7 +5318,7 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
             if not _package_webxdc(output_path, cache_path, title, url, og_image_path=og_img_path):
                 raise RuntimeError("WebXDC packaging failed")
         else:
-            safe_fname = _safe_filename(domain, mode == "archive")
+            safe_fname = _safe_filename(domain, mode == "archive", f"{urlhash}{mode}")
             cache_path = os.path.join(CACHE_DIR, safe_fname)
             shutil.move(output_path, cache_path)
             
@@ -5004,13 +5395,11 @@ def _handle_preview_command(bot, accid, event, mode: str):
               "• Reply `/preview`, `/webxdc` or `/archive` to another message containing a link.")
         return
 
-    # Spawn thread to run in background
-    t = threading.Thread(
-        target=_do_preview, 
-        args=(bot, accid, msg.chat_id, msg.id, msg.from_id, url, mode), 
-        daemon=True
-    )
-    t.start()
+    # Run in the background, within the global limits
+    _start_job_or_react(bot, accid, msg.id, _do_preview,
+                        (bot, accid, msg.chat_id, msg.id, msg.from_id, url, mode),
+                        user_id=msg.from_id, chat_id=msg.chat_id, heavy=True,
+                        pool="archive" if mode == "archive" else "heavy")
 
 
 def _save_to_karakeep(url: str) -> tuple[bool, str]:
@@ -5030,14 +5419,14 @@ def _save_to_karakeep(url: str) -> tuple[bool, str]:
     )
     try:
         with _urlopen(req, timeout=15) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+            body = json.loads(_read_api(resp).decode("utf-8"))
             bookmark_id = body.get("id", "")
             if not bookmark_id:
                 return False, "No ID returned in response"
     except urllib.error.HTTPError as e:
         error_body = ""
         try:
-            error_body = e.read().decode("utf-8", errors="replace")[:200]
+            error_body = e.read(65536).decode("utf-8", errors="replace")[:200]
         except Exception:
             pass
         logger.warning(f"KaraKeep API error {e.code}: {error_body}")
@@ -5089,7 +5478,7 @@ def _check_wayback_availability(url: str, auth_header: str | None = None, max_ag
             headers["Authorization"] = auth_header
         req = urllib.request.Request(api_url, headers=headers)
         with _urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_api(resp).decode("utf-8"))
             snapshots = data.get("archived_snapshots", {})
             closest = snapshots.get("closest", {})
             if closest.get("available") and closest.get("url"):
@@ -5153,7 +5542,7 @@ def _save_to_web_archive(url: str) -> tuple[bool, str]:
         )
         try:
             with _urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(_read_api(resp).decode("utf-8"))
                 job_id = data.get("job_id")
                 if not job_id:
                     if "url" in data:
@@ -5178,7 +5567,7 @@ def _save_to_web_archive(url: str) -> tuple[bool, str]:
                 )
                 try:
                     with _urlopen(status_req, timeout=15) as s_resp:
-                        s_data = json.loads(s_resp.read().decode("utf-8"))
+                        s_data = json.loads(_read_api(s_resp).decode("utf-8"))
                         status = s_data.get("status")
                         if status == "success":
                             timestamp = s_data.get("timestamp")
@@ -5205,7 +5594,7 @@ def _save_to_web_archive(url: str) -> tuple[bool, str]:
         except urllib.error.HTTPError as e:
             error_body = ""
             try:
-                error_body = e.read().decode("utf-8", errors="replace")
+                error_body = e.read(65536).decode("utf-8", errors="replace")
             except Exception:
                 pass
             logger.warning(f"SPN2 HTTP error {e.code}: {e.reason}. Detail: {error_body}")
@@ -5302,7 +5691,7 @@ def _save_to_archive_today(url: str) -> tuple[bool, str]:
                     }
                 )
                 with _urlopen(get_req, timeout=10) as resp:
-                    html = resp.read().decode("utf-8", errors="replace")
+                    html = _read_api(resp).decode("utf-8", errors="replace")
                     match = re.search(r'name=["\']submitid["\']\s+value=["\']([^"\']+)["\']', html) or \
                             re.search(r'value=["\']([^"\']+)["\']\s+name=["\']submitid["\']', html)
                     if match:
@@ -5346,7 +5735,7 @@ def _save_to_archive_today(url: str) -> tuple[bool, str]:
                     return True, final_url
 
                 # Check response body for location or refresh or wip links
-                body = resp.read().decode("utf-8", errors="replace")
+                body = _read_api(resp).decode("utf-8", errors="replace")
 
                 # Look for meta refresh
                 meta_match = re.search(r'<meta[^>]+http-equiv=["\']refresh["\'][^>]+content=["\'][^"\']*url=([^"\'>\s]+)', body, re.IGNORECASE)
@@ -5423,7 +5812,7 @@ def _save_to_ghostarchive(url: str) -> tuple[bool, str]:
                 logger.info(f"Ghostarchive save succeeded: {final_url}")
                 return True, final_url
 
-            body = resp.read().decode("utf-8", errors="replace")
+            body = _read_api(resp).decode("utf-8", errors="replace")
 
             # Look for meta refresh
             meta_match = re.search(r'<meta[^>]+http-equiv=["\']refresh["\'][^>]+content=["\'][^"\']*url=([^"\'>\s]+)', body, re.IGNORECASE)
@@ -5488,7 +5877,11 @@ def _do_keep(bot, accid, chat_id, msg_id, from_id, url: str):
         except Exception as e:
             logger.error(f"Failed to send KaraKeep notification to private chat for admin {from_id}: {e}")
 
-    # 2. Try saving to Web Archive first
+    # 2. Try saving to Web Archive first (submissions to archive.org / archive.today are budgeted per hour)
+    if not is_admin and not _hourly_budget_ok("keep:*", KEEP_HOURLY_LIMIT):
+        _react(bot, accid, msg_id, "⏱")
+        _send(bot, accid, chat_id, "⏱ Too many archive requests right now. Please try again later.")
+        return
     wa_success, wa_result = _save_to_web_archive(url)
     if wa_success:
         _react(bot, accid, msg_id, "☑️")
@@ -5625,18 +6018,19 @@ def _handle_keep_command(bot, accid, event):
               f"• Reply `/keep` to any message containing a link.")
         return
 
-    if _is_internal_or_invalid_url(url):
+    if _is_internal_or_invalid_url(url, resolve=False):
         _react(bot, accid, msg.id, "❌")
         _send(bot, accid, msg.chat_id, "❌ Failed to process URL.\nReason: Local, internal, or invalid host/IP address.")
         return
 
+    if _is_rate_limited(bot, accid, msg.from_id):
+        _react(bot, accid, msg.id, "⏱")
+        return
+
     _react(bot, accid, msg.id, "🏛️" if not (_is_dc_admin(bot, accid, msg.from_id) and _karakeep_enabled()) else "🔖")
-    t = threading.Thread(
-        target=_do_keep,
-        args=(bot, accid, msg.chat_id, msg.id, msg.from_id, url),
-        daemon=True,
-    )
-    t.start()
+    _start_job_or_react(bot, accid, msg.id, _do_keep,
+                        (bot, accid, msg.chat_id, msg.id, msg.from_id, url),
+                        user_id=msg.from_id, chat_id=msg.chat_id, heavy=True)
 
 
 def _handle_jina_command(bot, accid, event):
@@ -5672,7 +6066,7 @@ def _handle_jina_command(bot, accid, event):
                 headers={"User-Agent": STANDARD_USER_AGENT}
             )
             with _urlopen(req, timeout=10) as response:
-                data = json.loads(response.read().decode("utf-8"))
+                data = json.loads(_read_api(response).decode("utf-8"))
             
             wallet = data.get("wallet", {})
             total_balance = wallet.get("total_balance", 0)
@@ -5774,7 +6168,7 @@ def _do_tldr(bot, accid, chat_id, req_msg_id, from_id, url: str):
             _send(bot, accid, chat_id, "❌ Failed to generate summary via Gemini API.")
             return
             
-        clean_title = (title or "Article").replace("[", "(").replace("]", ")")
+        clean_title = _caption_text(title or "Article")
         lang_suffix = f" ({lang})" if lang != "AUTO" else ""
         reply = f"⚡ **TL;DR**{lang_suffix}{_ai_model_tag(summary)}:\n\n{summary}\n\n🔗 [{clean_title}]({url})"
         
@@ -5894,24 +6288,18 @@ def _handle_tldr_command(bot, accid, event):
     url = _extract_url_from_msg_or_payload(payload, msg)
     
     if url:
-        t = threading.Thread(
-            target=_do_tldr,
-            args=(bot, accid, msg.chat_id, msg.id, msg.from_id, url),
-            daemon=True
-        )
-        t.start()
+        _start_job_or_react(bot, accid, msg.id, _do_tldr,
+                            (bot, accid, msg.chat_id, msg.id, msg.from_id, url),
+                            user_id=msg.from_id, chat_id=msg.chat_id)
         return
 
     # Check for audio / voice message attachment or quote/reply
     try:
         audio_bytes, audio_mime = _extract_audio_from_msg_or_quote(bot, accid, msg)
         if audio_bytes:
-            t = threading.Thread(
-                target=_do_tldr_audio,
-                args=(bot, accid, msg.chat_id, msg.id, msg.from_id, audio_bytes, audio_mime or "audio/ogg", payload or None),
-                daemon=True
-            )
-            t.start()
+            _start_job_or_react(bot, accid, msg.id, _do_tldr_audio,
+                                (bot, accid, msg.chat_id, msg.id, msg.from_id, audio_bytes, audio_mime or "audio/ogg", payload or None),
+                                user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
             return
     except MediaTooLargeError:
         _react(bot, accid, msg.id, "❌")
@@ -5937,12 +6325,9 @@ def _handle_tldr_command(bot, accid, event):
             _send(bot, accid, msg.chat_id, "❌ Message is too short to summarize (minimum 50 characters).")
             return
 
-        t = threading.Thread(
-            target=_do_tldr_text,
-            args=(bot, accid, msg.chat_id, msg.id, msg.from_id, clean_text),
-            daemon=True
-        )
-        t.start()
+        _start_job_or_react(bot, accid, msg.id, _do_tldr_text,
+                            (bot, accid, msg.chat_id, msg.id, msg.from_id, clean_text),
+                            user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
         return
 
     _send(bot, accid, msg.chat_id,
@@ -6013,7 +6398,7 @@ def _do_ai_query(
 
         lang_suffix = f" ({lang})" if lang != "AUTO" else ""
         if url:
-            clean_title = (title or "Link").replace("[", "(").replace("]", ")")
+            clean_title = _caption_text(title or "Link")
             reply = _fit_dc_text(f"🤖 **AI**{lang_suffix}{_ai_model_tag(answer)}:\n\n", str(answer), f"\n\n🔗 [{clean_title}]({url})")
         else:
             reply = _fit_dc_text(f"🤖 **AI**{lang_suffix}{_ai_model_tag(answer)}:\n\n", str(answer))
@@ -6082,7 +6467,7 @@ def _handle_ai_command(bot, accid, event):
     url = _extract_url_from_msg_or_payload(payload, msg)
 
     if url:
-        if _is_internal_or_invalid_url(url):
+        if _is_internal_or_invalid_url(url, resolve=False):
             logger.info(f"Local or invalid URL check hit for /ai: {url} in chat {msg.chat_id}")
             _react(bot, accid, msg.id, "❌")
             _send(bot, accid, msg.chat_id, "❌ Failed to process URL.\nReason: Local, internal, or invalid host/IP address.")
@@ -6151,7 +6536,7 @@ def _handle_ai_command(bot, accid, event):
                     image_mime=media_mime if ('media_mime' in locals() and locals().get('media_type') == "image") else "image/jpeg",
                 )
 
-        threading.Thread(target=_do_ai_with_url, daemon=True).start()
+        _start_job(_do_ai_with_url, user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
         return
 
     # No URL: run background thread for prompt / quote / media processing
@@ -6203,7 +6588,7 @@ def _handle_ai_command(bot, accid, event):
             image_mime=media_mime if media_type == "image" else "image/jpeg",
         )
 
-    threading.Thread(target=_do_ai_async, daemon=True).start()
+    _start_job(_do_ai_async, user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
 
 def _do_google_query(bot, accid, chat_id, req_msg_id, from_id, query: str):
     """Processes a /google query in a background thread."""
@@ -6279,7 +6664,29 @@ def _handle_google_command(bot, accid, event):
               "• Reply `/google` to any message to look it up.")
         return
 
-    threading.Thread(target=_do_google_query, args=(bot, accid, msg.chat_id, msg.id, msg.from_id, query), daemon=True).start()
+    _start_job(_do_google_query, (bot, accid, msg.chat_id, msg.id, msg.from_id, query), user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
+
+# Who may change per-chat settings (/webpreview on|off, /lang <code>): in a 1:1 chat the user,
+# in a group the bot administrator (Delta Chat groups have no admin role; members are equal).
+# CHAT_SETTINGS_POLICY=members lets every group member do it as before.
+CHAT_SETTINGS_POLICY = (os.environ.get("CHAT_SETTINGS_POLICY", "admin") or "admin").strip().lower()
+
+
+def _can_change_chat_settings(bot, accid, chat_id, from_id) -> bool:
+    if CHAT_SETTINGS_POLICY == "members":
+        return True
+    if _is_dc_admin(bot, accid, from_id):
+        return True
+    return _is_private_chat(bot, accid, chat_id)
+
+
+def _who_changed(bot, accid, from_id) -> str:
+    try:
+        name = bot.rpc.get_contact(accid, from_id).display_name or ""
+    except Exception:
+        name = ""
+    return _caption_text(name, 40) or "someone"
+
 
 def _handle_lang_command(bot, accid, event):
     """Processes /lang command to view or set preferred summary language for a chat."""
@@ -6311,9 +6718,13 @@ def _handle_lang_command(bot, accid, event):
         _send(bot, accid, msg.chat_id, "❌ Invalid language code format. Example: `/lang RU` or `/lang EN`.")
         return
         
+    if not _can_change_chat_settings(bot, accid, msg.chat_id, msg.from_id):
+        _react(bot, accid, msg.id, "❌")
+        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can change the summary language of a group chat.")
+        return
     database.set_chat_lang(msg.chat_id, lang_code)
     _react(bot, accid, msg.id, "☑️")
-    _send(bot, accid, msg.chat_id, f"✅ Preferred summary language for this chat set to **{lang_code}**.")
+    _send(bot, accid, msg.chat_id, f"✅ Preferred summary language for this chat set to **{lang_code}** (by {_who_changed(bot, accid, msg.from_id)}).")
 
 
 # ── Command Listeners ──
@@ -6502,12 +6913,17 @@ def webpreview_command(bot, accid, event):
         if len(parts) > 1:
             payload = parts[1].strip().lower()
     
+    if payload in ("off", "0", "false", "on", "1", "true") and not _can_change_chat_settings(bot, accid, msg.chat_id, msg.from_id):
+        _react(bot, accid, msg.id, "❌")
+        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can switch automatic previews on or off in a group chat.")
+        return
+
     if payload in ("off", "0", "false"):
         database.set_webpreview_disabled(msg.chat_id, True)
-        _send(bot, accid, msg.chat_id, "🔇 WebPreview has been disabled for this chat. I will no longer preview links automatically. You can still use `/preview`, `/archive`, or `/keep` on links manually.")
+        _send(bot, accid, msg.chat_id, f"🔇 WebPreview has been disabled for this chat (by {_who_changed(bot, accid, msg.from_id)}). I will no longer preview links automatically. You can still use `/preview`, `/archive`, or `/keep` on links manually.")
     elif payload in ("on", "1", "true"):
         database.set_webpreview_disabled(msg.chat_id, False)
-        _send(bot, accid, msg.chat_id, "🔊 WebPreview has been enabled for this chat. Links will be parsed automatically.")
+        _send(bot, accid, msg.chat_id, f"🔊 WebPreview has been enabled for this chat (by {_who_changed(bot, accid, msg.from_id)}). Links will be parsed automatically.")
     else:
         is_disabled = database.is_webpreview_disabled(msg.chat_id)
         status = "disabled 🔇" if is_disabled else "enabled 🔊"
@@ -6611,6 +7027,9 @@ def donate_command(bot, accid, event):
 
 @dc_cli.on(events.NewMessage(command="/stats"))
 def stats_command(bot, accid, event):
+    if _is_rate_limited(bot, accid, event.msg.from_id):
+        _react(bot, accid, event.msg.id, "⏱")
+        return
     s = database.get_stats()
     api_s = database.get_api_stats()
     c_s = database.get_cache_stats()
@@ -6649,16 +7068,10 @@ def stats_command(bot, accid, event):
     )
 
     if JINA_API_KEY:
-        try:
-            check_url = f"https://dash.jina.ai/api/v1/api_key/fe_user?api_key={JINA_API_KEY}"
-            req = urllib.request.Request(check_url, headers={"User-Agent": STANDARD_USER_AGENT})
-            with _urlopen(req, timeout=5) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            wallet = data.get("wallet", {})
-            tot_bal = wallet.get("total_balance", 0)
-            reply += f"JINA AI token balance: {tot_bal:,}\n"
-        except Exception:
-            pass
+        # Last balance seen by the hourly check; the refresh runs in the background, never in this handler
+        threading.Thread(target=_check_jina_balance, name="jina-balance", daemon=True).start()
+        if _jina_balance_value is not None:
+            reply += f"JINA AI token balance: {_jina_balance_value:,}\n"
 
     if GEMINI_API_KEY:
         now = time.time()
@@ -6879,6 +7292,7 @@ def initadmin_command(bot, accid, event):
     contact = bot.rpc.get_contact(accid, msg.from_id)
     email = contact.address
     database.set_config("admin_dc_email", email)
+    _forget_admin_cache()
 
     fp = _get_contact_fingerprint(bot, accid, msg.from_id, contact=contact)
     if fp:
@@ -7167,6 +7581,9 @@ def _do_reaction_karakeep(bot, accid, chat_id, msg_id, contact_id, url: str):
 
 
 def _do_reaction_archive(bot, accid, chat_id, msg_id, contact_id, url: str):
+    if not _is_dc_admin(bot, accid, contact_id) and not _hourly_budget_ok("keep:*", KEEP_HOURLY_LIMIT):
+        _react(bot, accid, msg_id, "⏱")
+        return
     ok, result = _save_to_web_archive(url)
     if not ok:
         logger.warning(f"Web Archive save by reaction failed for {url}: {result}")
@@ -7196,7 +7613,7 @@ def _handle_reaction(bot, accid, chat_id: int, msg_id: int, contact_id: int, act
             url = _clean_url_params(_strip_url_trailing_junk(m.group(1)))
     if not url:
         return
-    if _is_internal_or_invalid_url(url):
+    if _is_internal_or_invalid_url(url, resolve=False):
         _react(bot, accid, msg_id, "❌")
         return
     if database.is_excluded(url):
@@ -7218,7 +7635,15 @@ def _handle_reaction(bot, accid, chat_id: int, msg_id: int, contact_id: int, act
         else:
             mode = "webxdc" if action == "webxdc" else "readability"
             worker, args = _do_preview, (bot, accid, chat_id, msg_id, contact_id, url, mode)
-    threading.Thread(target=worker, args=args, daemon=True).start()
+    _start_job_or_react(bot, accid, msg_id, worker, args, user_id=contact_id, chat_id=chat_id,
+                        heavy=worker in (_do_preview, _do_reaction_archive),
+                        pool="heavy")
+
+
+@dc_cli.on(RawEvent(EventType.CHAT_MODIFIED))
+def on_chat_modified(bot, accid, event):
+    """Members may have changed: forget which helper bots (YT Bot, TG Bridge) the chat has."""
+    _forget_chat_bots(getattr(event, "chat_id", None))
 
 
 @dc_cli.on(RawEvent(EventType.REACTIONS_CHANGED))
@@ -7286,26 +7711,17 @@ def on_new_message(bot, accid, event):
 
         if cmd_type == "keep":
             _react(bot, accid, msg.id, "🏛️" if not (_is_dc_admin(bot, accid, msg.from_id) and _karakeep_enabled()) else "🔖")
-            t = threading.Thread(
-                target=_do_keep,
-                args=(bot, accid, msg.chat_id, msg.id, msg.from_id, url),
-                daemon=True
-            )
-            t.start()
+            _start_job_or_react(bot, accid, msg.id, _do_keep,
+                                (bot, accid, msg.chat_id, msg.id, msg.from_id, url),
+                                user_id=msg.from_id, chat_id=msg.chat_id, heavy=True)
         elif cmd_type == "tldr":
-            t = threading.Thread(
-                target=_do_tldr,
-                args=(bot, accid, msg.chat_id, msg.id, msg.from_id, url),
-                daemon=True
-            )
-            t.start()
+            _start_job_or_react(bot, accid, msg.id, _do_tldr,
+                                (bot, accid, msg.chat_id, msg.id, msg.from_id, url),
+                                user_id=msg.from_id, chat_id=msg.chat_id)
         elif cmd_type == "download":
-            t = threading.Thread(
-                target=_do_download, 
-                args=(bot, accid, msg.chat_id, msg.id, msg.from_id, url), 
-                daemon=True
-            )
-            t.start()
+            _start_job_or_react(bot, accid, msg.id, _do_download,
+                                (bot, accid, msg.chat_id, msg.id, msg.from_id, url),
+                                user_id=msg.from_id, chat_id=msg.chat_id, heavy=True)
         else:
             if cmd_type == "webxdc":
                 mode = "webxdc"
@@ -7313,12 +7729,10 @@ def on_new_message(bot, accid, event):
                 mode = "archive"
             else:
                 mode = "readability"
-            t = threading.Thread(
-                target=_do_preview, 
-                args=(bot, accid, msg.chat_id, msg.id, msg.from_id, url, mode), 
-                daemon=True
-            )
-            t.start()
+            _start_job_or_react(bot, accid, msg.id, _do_preview,
+                                (bot, accid, msg.chat_id, msg.id, msg.from_id, url, mode),
+                                user_id=msg.from_id, chat_id=msg.chat_id, heavy=True,
+                                pool="archive" if mode == "archive" else "heavy")
         return
 
     # Automatic welcoming & auto-parsing of links in chats/groups
@@ -7326,11 +7740,10 @@ def on_new_message(bot, accid, event):
         is_private = _is_private_chat(bot, accid, msg.chat_id)
         if is_private:
             # 1. Greet user if not greeted yet
-            greeted_key = f"greeted_{msg.from_id}"
-            if not database.get_config(greeted_key):
+            if not database.is_greeted(msg.from_id):
                 help_text = get_help_text(bot, accid, msg.from_id)
                 _send(bot, accid, msg.chat_id, help_text)
-                database.set_config(greeted_key, "1")
+                database.set_greeted(msg.from_id)
 
         # 2. Automatically parse URLs sent in chat (if not starting with a slash command or bot card prefix and previews enabled)
         if not text.startswith(("/", "📰", "🌐", "🤖", "📷", "💬")) and not database.is_webpreview_disabled(msg.chat_id):
@@ -7339,26 +7752,23 @@ def on_new_message(bot, accid, event):
                 raw_url = _strip_url_trailing_junk(url_match.group(1))
                 url = _clean_url_params(raw_url)
                 
-                if _is_internal_or_invalid_url(url):
-                    return
-
-                # Check if it's a direct image link and process it
-                if _is_image_url(url):
-                    logger.info(f"Detected direct image URL in chat {msg.chat_id}: {url}")
-                    success, result_path, compress_info = _download_and_compress_image(url, msg.chat_id)
-                    if success:
-                        t = threading.Thread(
-                            target=_send_image_to_chat,
-                            args=(bot, accid, msg.chat_id, result_path, compress_info, url),
-                            daemon=True
-                        )
-                        t.start()
-                    else:
-                        logger.warning(f"Failed to download/compress image {url}: {result_path}")
+                # No DNS here: this is the event thread. The worker resolves, and every
+                # connection is pinned to a validated address.
+                if _is_internal_or_invalid_url(url, resolve=False):
                     return
 
                 # Skip if the URL is in the exclusions
                 if database.is_excluded(url):
+                    return
+
+                # Direct image link: handled on a worker, after the exclusion and rate limit checks
+                if _is_image_url(url):
+                    if _is_rate_limited(bot, accid, msg.from_id):
+                        if is_private:
+                            _react(bot, accid, msg.id, "⏱")
+                        return
+                    logger.info(f"Detected direct image URL in chat {msg.chat_id}: {url}")
+                    _start_job(_do_direct_image, (bot, accid, msg.chat_id, url), user_id=msg.from_id, chat_id=msg.chat_id)
                     return
 
                 # Skip if YT Bot is in the chat and this is a link handled by YT Bot
@@ -7384,10 +7794,9 @@ def on_new_message(bot, accid, event):
                             return
                     
                 # Skip if TG Bridge is in the chat and this is a specific Telegram post
-                if _is_tg_bridge_in_chat(bot, accid, msg.chat_id):
-                    if _is_telegram_post_url(url):
-                        logger.info(f"Skipping link auto-preview for {url} since TG Bridge is present and handles it.")
-                        return
+                if _is_telegram_post_url(url) and _is_tg_bridge_in_chat(bot, accid, msg.chat_id):
+                    logger.info(f"Skipping link auto-preview for {url} since TG Bridge is present and handles it.")
+                    return
 
                 # Rate limiting check
                 if _is_rate_limited(bot, accid, msg.from_id):
@@ -7395,13 +7804,9 @@ def on_new_message(bot, accid, event):
                         _react(bot, accid, msg.id, "⏱")
                     return
                 
-                # Run link preview generation in background thread
-                t = threading.Thread(
-                    target=_do_group_link_preview, 
-                    args=(bot, accid, msg.chat_id, msg.from_id, url), 
-                    daemon=True
-                )
-                t.start()
+                # Run link preview generation in a background thread, within the global limits
+                _start_job(_do_group_link_preview, (bot, accid, msg.chat_id, msg.from_id, url),
+                           user_id=msg.from_id, chat_id=msg.chat_id)
     except Exception as e:
         logger.error(f"Chat processing error: {e}")
 
@@ -7629,33 +8034,86 @@ def on_start(bot, args):
 
 # ── Cache Cleanup background task ──
 
+TEMP_DIR_PREFIXES = ("image_webp_", "image_orig_", "webdownload_", "webpreview_")
+
+
+def _prune_temp_dirs(max_age: float = 3600.0) -> int:
+    """Remove leftover work directories of crashed or abandoned jobs from the temp dir."""
+    removed = 0
+    base = tempfile.gettempdir()
+    now = time.time()
+    try:
+        with os.scandir(base) as it:
+            for e in it:
+                if e.is_dir(follow_symlinks=False) and e.name.startswith(TEMP_DIR_PREFIXES):
+                    try:
+                        if now - e.stat(follow_symlinks=False).st_mtime > max_age:
+                            shutil.rmtree(e.path, ignore_errors=True)
+                            removed += 1
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return removed
+
+
+def _prune_cache_dir(now: float | None = None) -> tuple[int, int]:
+    """Delete cache files older than CACHE_MAX_AGE, then the oldest ones while the cache is over
+    80% of CACHE_MAX_BYTES. One directory scan. Returns (files removed, bytes left)."""
+    now = time.time() if now is None else now
+    entries = []
+    removed = 0
+    try:
+        with os.scandir(CACHE_DIR) as it:
+            for e in it:
+                try:
+                    if not e.is_file(follow_symlinks=False):
+                        continue
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if now - st.st_mtime > CACHE_MAX_AGE:
+                    try:
+                        os.remove(e.path)
+                        removed += 1
+                    except OSError:
+                        pass
+                else:
+                    entries.append((st.st_mtime, st.st_size, e.path))
+    except OSError:
+        return 0, 0
+    total = sum(sz for _, sz, _ in entries)
+    if total > CACHE_MAX_BYTES:
+        target = int(CACHE_MAX_BYTES * 0.8)
+        for _mt, sz, path in sorted(entries):
+            if total <= target:
+                break
+            try:
+                os.remove(path)
+                removed += 1
+                total -= sz
+            except OSError:
+                pass
+    return removed, total
+
+
 def _cache_cleaner_loop():
-    """Background task to remove cache files and DB entries older than 1h."""
+    """Hourly: expire cache rows and files, enforce the cache size cap, prune old table rows and temp dirs."""
     logger.info("Cache cleaner thread started.")
     while True:
         try:
             # Clear expired cache entries from the database
             database.clear_expired_cache(CACHE_MAX_AGE)
-            # Prune old preview stats and API logs (retention 30 days) and flush buffered stats
+            # Prune old preview stats, API logs, url hashes (retention 30 days) and flush buffered stats
             database.cleanup_old_records(retention_days=30)
             database.flush_transport_stats()
 
-            if not os.path.exists(CACHE_DIR):
-                time.sleep(3600)
-                continue
-
-            now = time.time()
-            for f in os.listdir(CACHE_DIR):
-                path = os.path.join(CACHE_DIR, f)
-                if not os.path.isfile(path):
-                    continue
-                
-                mtime = os.path.getmtime(path)
-                if now - mtime > CACHE_MAX_AGE:
-                    logger.info(f"Removing old cache preview file: {f}")
-                    try:
-                        os.remove(path)
-                    except: pass
+            removed, left = _prune_cache_dir()
+            if removed:
+                logger.info(f"Cache cleaner removed {removed} files, {_format_size(left)} left")
+            tmp_removed = _prune_temp_dirs()
+            if tmp_removed:
+                logger.info(f"Cache cleaner removed {tmp_removed} stale temp directories")
         except Exception as e:
             logger.error(f"Error in cache cleaner loop: {e}")
             

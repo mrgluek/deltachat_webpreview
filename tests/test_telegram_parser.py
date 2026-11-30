@@ -182,7 +182,8 @@ class TestTgBridgeDelegation(unittest.TestCase):
         c1.display_name = "Alice"
         c2 = MagicMock()
         c2.display_name = "TG Bridge"
-        mock_bot.rpc.get_contact.side_effect = lambda accid, cid: c1 if cid == 10 else c2
+        mock_bot.rpc.get_contacts_by_ids.return_value = {10: c1, 20: c2}
+        bot._forget_chat_bots()
 
         self.assertTrue(bot._is_tg_bridge_in_chat(mock_bot, 1, 100))
 
@@ -191,7 +192,8 @@ class TestTgBridgeDelegation(unittest.TestCase):
         mock_bot.rpc.get_chat_contacts.return_value = [10]
         c1 = MagicMock()
         c1.display_name = "Alice"
-        mock_bot.rpc.get_contact.return_value = c1
+        mock_bot.rpc.get_contacts_by_ids.return_value = {10: c1}
+        bot._forget_chat_bots()
 
         self.assertFalse(bot._is_tg_bridge_in_chat(mock_bot, 1, 100))
 
@@ -216,7 +218,7 @@ class TestTgBridgeDelegation(unittest.TestCase):
 
         mock_preview.assert_not_called()
 
-    @patch("threading.Thread")
+    @patch("bot._start_job")
     @patch("bot._is_rate_limited", return_value=False)
     @patch("bot._is_duplicate_msg", return_value=False)
     @patch("bot._is_bot_blocked", return_value=False)

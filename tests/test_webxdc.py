@@ -79,7 +79,7 @@ class TestWebXDC(unittest.TestCase):
 
         mock_handle.assert_called_once_with(mock_bot, 1, event, mode="webxdc")
 
-    @patch("threading.Thread")
+    @patch("bot._start_job_or_react")
     @patch("bot._is_rate_limited", return_value=False)
     @patch("bot._is_bot_blocked", return_value=False)
     def test_dynamic_webxdc_trigger(self, mock_blocked, mock_rate_limit, mock_thread_cls):
@@ -90,10 +90,10 @@ class TestWebXDC(unittest.TestCase):
         bot.on_new_message(mock_bot, 1, event)
 
         mock_thread_cls.assert_called_once()
-        kwargs = mock_thread_cls.call_args[1]
-        self.assertEqual(kwargs["target"], bot._do_preview)
-        self.assertEqual(kwargs["args"][5], "https://example.com/dynamic")
-        self.assertEqual(kwargs["args"][6], "webxdc")
+        pos = mock_thread_cls.call_args[0]  # (bot, accid, msg_id, target, args)
+        self.assertEqual(pos[3], bot._do_preview)
+        self.assertEqual(pos[4][5], "https://example.com/dynamic")
+        self.assertEqual(pos[4][6], "webxdc")
 
 
     def test_process_soup_links(self):

@@ -183,8 +183,10 @@ class TestTldrAndLang(unittest.TestCase):
         mock_send.assert_called_once()
         self.assertIn("GEMINI_API_KEY", mock_send.call_args[0][3])
 
+    @patch("bot._who_changed", return_value="Alice")
+    @patch("bot._can_change_chat_settings", return_value=True)
     @patch("bot._send")
-    def test_lang_command(self, mock_send):
+    def test_lang_command(self, mock_send, _mock_can, _mock_who):
         mock_bot = MagicMock()
         event = MockEvent(chat_id=50, payload="RU", text="/lang RU")
         bot._handle_lang_command(mock_bot, 1, event)
@@ -193,7 +195,7 @@ class TestTldrAndLang(unittest.TestCase):
         mock_send.assert_called_once()
         self.assertIn("Preferred summary language for this chat set to **RU**", mock_send.call_args[0][3])
 
-    @patch("threading.Thread")
+    @patch("bot._start_job_or_react")
     @patch("bot._is_rate_limited", return_value=False)
     @patch("bot._is_bot_blocked", return_value=False)
     def test_dynamic_tldr_trigger(self, mock_blocked, mock_rate_limit, mock_thread_cls):
@@ -204,9 +206,9 @@ class TestTldrAndLang(unittest.TestCase):
         bot.on_new_message(mock_bot, 1, event)
 
         mock_thread_cls.assert_called_once()
-        kwargs = mock_thread_cls.call_args[1]
-        self.assertEqual(kwargs["target"], bot._do_tldr)
-        self.assertEqual(kwargs["args"][5], "https://news.org/dynamic")
+        pos = mock_thread_cls.call_args[0]  # (bot, accid, msg_id, target, args)
+        self.assertEqual(pos[3], bot._do_tldr)
+        self.assertEqual(pos[4][5], "https://news.org/dynamic")
 
     @patch("bot._is_dc_admin")
     def test_format_preview_buttons(self, mock_is_admin):

@@ -34,6 +34,7 @@ class TestOwnFingerprintCache(unittest.TestCase):
         database.set_admin_fingerprint(ADMIN_FP)
         dc_fingerprint.forget_self_fingerprint()
         bot._user_rate_limits.clear()
+        bot._forget_admin_cache()
 
     def tearDown(self):
         database.DB_PATH = self._old_db
@@ -64,7 +65,8 @@ class TestOwnFingerprintCache(unittest.TestCase):
         for sender in range(100, 1100):  # distinct senders, so none is rate limited
             self.assertFalse(bot._is_rate_limited(b, 1, sender))
         self.assertLessEqual(b.rpc.get_chat_securejoin_qr_code.call_count, 1)
-        self.assertEqual(b.rpc.get_contact_encryption_info.call_count, 1000)  # per-contact info stays
+        # 2.33.0: a user who is not limited is not looked up at all (the admin check is only for limited users)
+        self.assertEqual(b.rpc.get_contact_encryption_info.call_count, 0)
 
     def test_1000_admin_checks_cost_at_most_one_qr_call(self):
         b = make_bot()

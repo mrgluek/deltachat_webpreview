@@ -74,6 +74,23 @@ def init_db():
             )
         ''')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_url_hashes_url ON url_hashes(url)')
+        try:
+            cursor.execute("ALTER TABLE url_hashes ADD COLUMN created_at INTEGER")
+        except sqlite3.OperationalError:
+            pass
+        # Rows from before the column existed start their 30 days now
+        cursor.execute("UPDATE url_hashes SET created_at = CAST(strftime('%s','now') AS INTEGER) WHERE created_at IS NULL")
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_url_hashes_created_at ON url_hashes(created_at)')
+
+        # Contacts that already got the welcome text (was one `greeted_<id>` row each in config)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS greeted (
+                contact_id INTEGER PRIMARY KEY,
+                created_at INTEGER DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+            )
+        ''')
+        cursor.execute("INSERT OR IGNORE INTO greeted (contact_id) SELECT CAST(substr(key, 9) AS INTEGER) FROM config WHERE key LIKE 'greeted\\_%' ESCAPE '\\'")
+        cursor.execute("DELETE FROM config WHERE key LIKE 'greeted\\_%' ESCAPE '\\'")
 
         # URL exclusions blacklist table
         cursor.execute('''
@@ -418,6 +435,10 @@ def cleanup_old_records(retention_days: int = 30) -> dict[str, int]:
             cleaned["cache_log"] = cursor.rowcount
             cursor.execute("DELETE FROM bot_msgs WHERE created_at < ?", (cutoff,))
             cleaned["bot_msgs"] = cursor.rowcount
+            cursor.execute("DELETE FROM url_hashes WHERE created_at < ?", (cutoff,))
+            cleaned["url_hashes"] = cursor.rowcount
+            cursor.execute("DELETE FROM greeted WHERE created_at < ?", (now - 365 * 86400,))
+            cleaned["greeted"] = cursor.rowcount
             # Cost history is tiny and the monthly search quota needs it, so it is kept for 400 days
             cursor.execute("DELETE FROM google_usage WHERE created_at < ?", (now - 400 * 86400,))
             cleaned["google_usage"] = cursor.rowcount
@@ -639,37 +660,66 @@ def add_cached_og(url_key: str, title: str, image_path: str | None, warning: str
         finally:
             conn.close()
 
-def get_or_create_url_hash(url: str) -> str:
+MAX_HASH_ATTEMPTS = 32
+
+
+def _hash_candidate(url: str, attempt: int) -> str:
+    """8 hex characters (the length the /preview_<hash> commands expect). Each attempt hashes the
+    URL again with the attempt number, so keys that collide at one attempt do not at the next."""
     import hashlib
+    data = url if attempt == 0 else f"{attempt}\x00{url}"
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()[:8]
+
+
+def get_or_create_url_hash(url: str) -> str:
+    """Short key for a URL. Never loops without end: after MAX_HASH_ATTEMPTS salted hashes it raises."""
     clean_url = url.strip()
-    url_hash = hashlib.md5(clean_url.encode("utf-8")).hexdigest()[:8]
-    
+
     with _lock:
         conn = _connect()
         try:
             cursor = conn.cursor()
             
             # Check if already exists
-            cursor.execute("SELECT url_key FROM url_hashes WHERE url = ?", (clean_url,))
+            cursor.execute("SELECT url_key, created_at FROM url_hashes WHERE url = ?", (clean_url,))
             row = cursor.fetchone()
             if row:
+                # A key still in use must not be pruned: refresh it, at most once a day
+                if (row[1] or 0) < time.time() - 86400:
+                    cursor.execute("UPDATE url_hashes SET created_at = ? WHERE url_key = ?", (int(time.time()), row[0]))
+                    conn.commit()
                 return row[0]
             
-            candidate_key = url_hash
-            attempts = 0
-            while True:
+            for attempt in range(MAX_HASH_ATTEMPTS):
+                candidate_key = _hash_candidate(clean_url, attempt)
                 cursor.execute("SELECT url FROM url_hashes WHERE url_key = ?", (candidate_key,))
                 existing_row = cursor.fetchone()
                 if not existing_row:
-                    break
+                    cursor.execute(
+                        "INSERT INTO url_hashes (url_key, url, created_at) VALUES (?, ?, CAST(strftime('%s','now') AS INTEGER))",
+                        (candidate_key, clean_url))
+                    conn.commit()
+                    return candidate_key
                 if existing_row[0] == clean_url:
-                    break
-                attempts += 1
-                candidate_key = f"{url_hash[:-1]}{attempts}"[:8]
-                
-            cursor.execute("INSERT OR REPLACE INTO url_hashes (url_key, url) VALUES (?, ?)", (candidate_key, clean_url))
+                    return candidate_key
+            raise RuntimeError("no free short hash for this URL")
+        finally:
+            conn.close()
+
+def is_greeted(contact_id: int) -> bool:
+    with _lock:
+        conn = _connect()
+        try:
+            return conn.execute("SELECT 1 FROM greeted WHERE contact_id = ?", (contact_id,)).fetchone() is not None
+        finally:
+            conn.close()
+
+def set_greeted(contact_id: int):
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute("INSERT OR IGNORE INTO greeted (contact_id) VALUES (?)", (contact_id,))
             conn.commit()
-            return candidate_key
         finally:
             conn.close()
 
@@ -731,9 +781,31 @@ def is_excluded(url: str) -> bool:
         finally:
             conn.close()
 
-def add_invidious_domain(domain: str):
-    """Save an Invidious domain to database config."""
-    set_config(f"invidious_domain_{domain.strip().lower()}", "1")
+MAX_INVIDIOUS_DOMAINS = 200
+
+
+def add_invidious_domain(domain: str) -> bool:
+    """Save an Invidious domain to database config. False when the list is full or the name is odd.
+
+    Pages can claim to be an Invidious front-end, so anyone can make the bot add a row: the list is capped."""
+    domain = domain.strip().lower()
+    if not domain or len(domain) > 253:
+        return False
+    key = f"invidious_domain_{domain}"
+    with _lock:
+        conn = _connect()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 FROM config WHERE key = ?", (key,))
+            if not cursor.fetchone():
+                cursor.execute("SELECT COUNT(*) FROM config WHERE key LIKE 'invidious_domain_%'")
+                if cursor.fetchone()[0] >= MAX_INVIDIOUS_DOMAINS:
+                    return False
+            cursor.execute("INSERT OR REPLACE INTO config (key, value) VALUES (?, '1')", (key,))
+            conn.commit()
+            return True
+        finally:
+            conn.close()
 
 def remove_invidious_domain(domain: str):
     """Remove an Invidious domain from database config."""

@@ -619,6 +619,15 @@ MAX_IMAGE_PIXELS = _env_int("MAX_IMAGE_PIXELS", 20_000_000, 4_000_000, 100_000_0
 MAX_JPEG_SOURCE_PIXELS = 200_000_000    # a JPEG may be this large in the header if draft() can reduce it
 MAX_ANIMATION_PIXELS = 200_000_000      # width x height x frames of one animation
 MAX_ANIMATION_FRAMES = 60               # more frames than this: only the first frame is kept
+# Pillow's WebP encoder takes all frames as a list, so every resized frame is held until the file is
+# written. Frames x output width x output height is capped at 20 MP (80 MB as RGBA); a longer or
+# larger animation is scaled down to fit, and kept as a still first frame below MIN_ANIMATION_DIM.
+MAX_ANIMATION_OUTPUT_PIXELS = 20_000_000
+# Source side: GIF/WebP/APNG frames are decoded one at a time (ImageSequence), but the decoder keeps
+# the canvas and the previous frame too, and an RGBA resize makes a premultiplied copy: about 5 full
+# frames at once. A frame above this size is not animated (still first frame).
+MAX_ANIMATION_FRAME_PIXELS = 6_000_000
+MIN_ANIMATION_DIM = 240
 MAX_INLINE_IMAGES = 30                  # images fetched per generated document
 MAX_INLINE_IMAGE_TOTAL = 20 * 1024 * 1024
 INLINE_IMAGES_DEADLINE = 60.0
@@ -1929,7 +1938,17 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
     n_frames = getattr(img, "n_frames", 1)
     # Animations with too many frames would need n_frames * pixels of memory: keep the first frame only
     is_animated = (getattr(img, "is_animated", False) and 1 < n_frames <= MAX_ANIMATION_FRAMES
+                   and orig_width * orig_height <= MAX_ANIMATION_FRAME_PIXELS
                    and orig_width * orig_height * n_frames <= MAX_ANIMATION_PIXELS)
+
+    anim_width, anim_height = new_width, new_height
+    if is_animated and n_frames * new_width * new_height > MAX_ANIMATION_OUTPUT_PIXELS:
+        scale = (MAX_ANIMATION_OUTPUT_PIXELS / (n_frames * new_width * new_height)) ** 0.5
+        anim_width, anim_height = max(1, int(new_width * scale)), max(1, int(new_height * scale))
+        if max(anim_width, anim_height) < MIN_ANIMATION_DIM:
+            is_animated = False  # too many frames to keep at a useful size: still first frame
+        else:
+            new_width, new_height = anim_width, anim_height
 
     if is_animated:
         frames = []

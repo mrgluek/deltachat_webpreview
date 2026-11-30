@@ -155,15 +155,50 @@ class DecodePaths(unittest.TestCase):
         self.assertEqual(src.count("= Image.open("), 1)  # only inside _open_image
 
 
+def _gif(w, h, n):
+    frames = [Image.new("RGB", (w, h), (i * 4 % 256, i * 37 % 256, i * 91 % 256)) for i in range(n)]
+    buf = io.BytesIO()
+    frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:], duration=50)
+    return buf.getvalue()
+
+
 class AnimationBound(unittest.TestCase):
-    def test_pixels_times_frames_is_bounded(self):
-        frames = [Image.new("P", (16, 16), i) for i in range(10)]
-        buf = io.BytesIO()
-        frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:], duration=50)
-        with patch.object(bot, "MAX_ANIMATION_PIXELS", 16 * 16 * 9):  # 10 frames: one too many
-            _, _, animated = bot._save_image_as_webp(bot._open_image(buf.getvalue()), io.BytesIO(), max_dim=800, quality=70)
+    def _convert(self, data):
+        out = io.BytesIO()
+        w, h, animated = bot._save_image_as_webp(bot._open_image(data), out, max_dim=800, quality=70)
+        res = Image.open(io.BytesIO(out.getvalue()))
+        return w, h, animated, res
+
+    def test_60_frames_of_800px_are_scaled_to_the_output_cap(self):
+        w, h, animated, res = self._convert(_gif(800, 800, 60))
+        self.assertTrue(animated)
+        self.assertEqual(res.n_frames, 60)  # no frames dropped
+        self.assertEqual(res.size, (w, h))
+        self.assertLess(w, 800)
+        self.assertLessEqual(60 * w * h, bot.MAX_ANIMATION_OUTPUT_PIXELS)  # what is held in memory
+
+    def test_animation_under_the_cap_is_unchanged(self):
+        w, h, animated, res = self._convert(_gif(400, 300, 20))
+        self.assertTrue(animated)
+        self.assertEqual((w, h), (400, 300))
+        self.assertEqual(res.n_frames, 20)
+
+    def test_too_small_to_keep_becomes_a_still(self):
+        with patch.object(bot, "MAX_ANIMATION_OUTPUT_PIXELS", 60 * 100 * 100):  # would need 100 px frames
+            w, h, animated, res = self._convert(_gif(800, 800, 60))
         self.assertFalse(animated)
-        self.assertLessEqual(bot.MAX_ANIMATION_PIXELS, 200_000_000)
+        self.assertEqual((w, h, res.n_frames), (800, 800, 1))
+
+    def test_large_frames_are_not_animated(self):
+        with patch.object(bot, "MAX_ANIMATION_FRAME_PIXELS", 100 * 100):
+            _, _, animated, res = self._convert(_gif(200, 200, 5))
+        self.assertFalse(animated)
+        self.assertEqual(res.n_frames, 1)
+
+    def test_pixels_times_frames_is_bounded(self):
+        with patch.object(bot, "MAX_ANIMATION_PIXELS", 16 * 16 * 9):  # 10 frames: one too many
+            _, _, animated, _ = self._convert(_gif(16, 16, 10))
+        self.assertFalse(animated)
 
 
 if __name__ == "__main__":

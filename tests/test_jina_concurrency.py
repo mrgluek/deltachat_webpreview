@@ -37,11 +37,12 @@ class _Probe:
                 self.running -= 1
 
 
-def _patches(probe, slots, timeout=45.0):
+def _patches(probe, slots, timeout=45.0, wait=5.0):
     return [
         patch.object(bot, "_jina_slots", threading.BoundedSemaphore(slots), create=True),
         patch.object(bot, "JINA_MAX_CONCURRENT", slots, create=True),
         patch.object(bot, "JINA_TIMEOUT_SECONDS", timeout),
+        patch.object(bot, "JINA_QUEUE_WAIT_SECONDS", wait, create=True),
         patch.object(bot, "_urlopen", side_effect=probe),
         patch("bot._jina_budget_ok", return_value=True),
         patch("bot._check_jina_balance"),
@@ -76,7 +77,7 @@ def _slot_free(sem) -> bool:
 class TestJinaConcurrency(unittest.TestCase):
     def _burst(self, slots, n=8):
         probe = _Probe()
-        with _Ctx(_patches(probe, slots)):
+        with _Ctx(_patches(probe, slots, wait=30.0)):
             with ThreadPoolExecutor(max_workers=n) as ex:
                 results = list(ex.map(lambda i: bot._fetch_from_jina(f"https://example.org/{i}"), range(n)))
         return probe, results
@@ -117,7 +118,7 @@ class TestJinaWaitBound(unittest.TestCase):
     def test_waiter_gives_up_within_bound_and_is_not_counted(self):
         probe = _Probe(hold=1.0)
         logged = []
-        with _Ctx(_patches(probe, 1, timeout=0.2)) as c:
+        with _Ctx(_patches(probe, 1, timeout=45.0, wait=0.2)) as c:
             sem = bot._jina_slots
             with patch("bot.database.log_api_call", side_effect=logged.append):
                 holder = threading.Thread(target=bot._fetch_from_jina, args=("https://example.org/slow",))
@@ -129,11 +130,59 @@ class TestJinaWaitBound(unittest.TestCase):
                 waited = time.monotonic() - t0
                 holder.join()
             self.assertEqual(result, (None, None, None, None))
-            self.assertLess(waited, 0.6)
+            self.assertLess(waited, 0.6)  # about the queue wait, far below the 45 s request timeout
             self.assertEqual(probe.calls, 1)          # the waiter never reached the network
             self.assertEqual(logged.count("jina"), 1)  # and was not counted in the budget
             self.assertTrue(bot._jina_gave_up())
             self.assertEqual(_slot_free(sem), 1)       # released after the slow call
+
+    def test_zero_wait_fails_at_once(self):
+        probe = _Probe(hold=0.6)
+        with _Ctx(_patches(probe, 1, wait=0.0)):
+            holder = threading.Thread(target=bot._fetch_from_jina, args=("https://example.org/slow",))
+            holder.start()
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            result = bot._fetch_from_jina("https://example.org/waiter")
+            self.assertLess(time.monotonic() - t0, 0.3)
+            holder.join()
+        self.assertEqual(result, (None, None, None, None))
+        self.assertEqual(probe.calls, 1)
+
+    def test_queue_wait_parsing(self):
+        p = bot._parse_jina_queue_wait
+        self.assertEqual(p(None, 45.0), 5.0)
+        self.assertEqual(p("", 45.0), 5.0)
+        self.assertEqual(p("2.5", 45.0), 2.5)
+        self.assertEqual(p("0", 45.0), 0.0)
+        for bad in ("abc", "-1", "nan", "inf"):
+            self.assertEqual(p(bad, 45.0), 5.0, bad)
+        self.assertEqual(p("100", 45.0), 45.0)
+        self.assertEqual(p(None, 3.0), 3.0)  # default never exceeds the request timeout
+        self.assertEqual(bot.JINA_QUEUE_WAIT_SECONDS, 5.0)
+
+    def test_give_up_flag_does_not_leak_into_next_job(self):
+        seen = []
+        done = threading.Event()
+
+        def first():
+            bot._job_ctx.jina_gave_up = True  # what a give-up inside this job leaves behind
+
+        def second():
+            seen.append(bot._jina_gave_up())
+            done.set()
+
+        with patch.dict(bot._pools, {"auto": threading.BoundedSemaphore(1)}):
+            ev = threading.Event()
+            def first_job():
+                first()
+                ev.set()
+            self.assertTrue(bot._start_job(first_job))
+            ev.wait(5)
+            time.sleep(0.1)
+            self.assertTrue(bot._start_job(second))
+            done.wait(5)
+        self.assertEqual(seen, [False])
 
     def test_released_after_success_error_and_timeout(self):
         for fail in (False, True):

@@ -133,6 +133,24 @@ def _parse_jina_max_concurrent(raw) -> int:
 
 JINA_MAX_CONCURRENT = _parse_jina_max_concurrent(os.environ.get("JINA_MAX_CONCURRENT"))
 _jina_slots = threading.BoundedSemaphore(JINA_MAX_CONCURRENT)
+# A call waits this long for a free Jina slot, then fails at once (the user can retry). 0 = do not wait.
+JINA_QUEUE_WAIT_DEFAULT = 5.0
+
+
+def _parse_jina_queue_wait(raw, timeout: float | None = None) -> float:
+    """JINA_QUEUE_WAIT_SECONDS: 0..JINA_TIMEOUT_SECONDS; a bad, non-finite or negative value gives the default,
+    too large is clamped."""
+    limit = JINA_TIMEOUT_SECONDS if timeout is None else timeout
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return min(JINA_QUEUE_WAIT_DEFAULT, limit)
+    if value != value or value in (float("inf"), float("-inf")) or value < 0:
+        return min(JINA_QUEUE_WAIT_DEFAULT, limit)
+    return min(value, limit)
+
+
+JINA_QUEUE_WAIT_SECONDS = _parse_jina_queue_wait(os.environ.get("JINA_QUEUE_WAIT_SECONDS"))
 JINA_BALANCE_ALERT_INTERVAL = 86400  # At most one private warning per day, across restarts
 _jina_balance_alert_lock = threading.Lock()
 _jina_balance_check_lock = threading.Lock()
@@ -3106,11 +3124,13 @@ def _start_job(target, args=(), user_id=None, chat_id=None, heavy: bool = False,
                 return
             try:
                 _job_ctx.user_id = user_id
+                _job_ctx.jina_gave_up = False
                 target(*args)
             except Exception as e:
                 logger.error(f"Job {getattr(target, '__name__', target)} failed: {e}")
             finally:
                 _job_ctx.user_id = None
+                _job_ctx.jina_gave_up = False  # a give-up in this job must not leak into the next one on this thread
                 slots.release()
         finally:
             with _jobs_lock:
@@ -3774,11 +3794,11 @@ def _fetch_from_jina(url: str, return_html: bool = False) -> tuple[str | None, s
     if not _jina_budget_ok():
         logger.warning(f"Jina budget used up, not fetching {url}")
         return None, None, None, None
-    # Wait for a slot for at most one request timeout. A call that gives up is not counted in the budget
+    # Wait for a slot for at most JINA_QUEUE_WAIT_SECONDS. A call that gives up is not counted in the budget
     # (the count is written below, after the slot is taken) and is flagged so that no failure is cached.
-    if not _jina_slots.acquire(timeout=JINA_TIMEOUT_SECONDS):
+    if not _jina_slots.acquire(timeout=JINA_QUEUE_WAIT_SECONDS):
         _job_ctx.jina_gave_up = True
-        logger.warning(f"Jina Reader busy ({JINA_MAX_CONCURRENT} calls running), gave up on {url} after {JINA_TIMEOUT_SECONDS:g} s")
+        logger.warning(f"Jina Reader busy ({JINA_MAX_CONCURRENT} calls running), gave up on {url} after waiting {JINA_QUEUE_WAIT_SECONDS:g} s for a slot")
         return None, None, None, None
     try:
         return _fetch_from_jina_slot(url, return_html)

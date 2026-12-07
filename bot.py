@@ -31,6 +31,7 @@ from bs4 import BeautifulSoup
 from readability import Document
 from PIL import Image
 import io
+import itertools
 import base64
 
 try:
@@ -62,7 +63,7 @@ CACHE_DIR = os.path.join("data", "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 CACHE_MAX_AGE = 86400  # 24 hours
  
-VERSION = "2.33.6"
+VERSION = "2.34.0"
 STANDARD_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 BOT_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
 NON_MOZILLA_USER_AGENT = "AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 deltachat-webpreview/1.0"
@@ -188,6 +189,17 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
 # (thinking models spend part of it on reasoning, so very low values give empty answers)
 AI_CONTEXT_CHARS = _env_int("AI_CONTEXT_CHARS", 16000, 1000, 200000)
 AI_MAX_OUTPUT_TOKENS = _env_int("AI_MAX_OUTPUT_TOKENS", 4096, 512, 16384)
+# Output limits of the other requests (thinking models spend part of the limit on reasoning, so keep headroom: Gemini 4 Hydrogen
+# averaged about 700 answer + 1200 thinking tokens per request in google_usage) and the page text a summary may read
+AI_SUMMARY_TOKENS = _env_int("AI_SUMMARY_TOKENS", 4096, 512, 16384)              # /tldr full summaries and voice-message summaries
+AI_SHORT_SUMMARY_TOKENS = _env_int("AI_SHORT_SUMMARY_TOKENS", 2048, 512, 16384)  # the one-paragraph TL;DR in previews
+AI_SUMMARY_CONTEXT_CHARS = _env_int("AI_SUMMARY_CONTEXT_CHARS", 20000, 1000, 200000)
+# A cut-off answer (finish reason MAX_TOKENS / length) or an empty one (reasoning ate the limit) is retried once per request
+# with twice the limit, at most this many tokens
+AI_RETRY_MAX_TOKENS = _env_int("AI_RETRY_MAX_TOKENS", 16384, 1024, 65536)
+# Optional reasoning depth for Gemini answers other than /google: minimal, low, medium, high (empty = the model's default)
+_raw_ai_think = (os.environ.get("AI_THINKING", "") or "").strip().lower()
+AI_THINKING = _raw_ai_think if _raw_ai_think in ("minimal", "low", "medium", "high") else ""
 # How long and how deep /ai and /google answers are; this sentence goes into the prompt as is
 _DEFAULT_AI_ANSWER_STYLE = (
     "Match the answer to the question. For a simple or factual question, answer directly in a word, a number or one or two sentences, "
@@ -227,12 +239,45 @@ GEMINI_TIME_BUDGET = float(os.environ.get("GEMINI_TIME_BUDGET", "30") or 30)
 # Consecutive Gemini timeouts that mean Google is overloaded, so the rest of the chain is skipped
 GEMINI_MAX_TIMEOUTS = 2
 
+# AI_CHAIN: one ordered list of "provider:model" steps (providers: gemini, openrouter; mixing and repeating are allowed),
+# e.g. "openrouter:anthropic/claude-haiku-5.5,gemini:gemini-4-hydrogen,openrouter:qwen/qwen3.8-27b:free".
+# Empty = the old behaviour: every model of GEMINI_MODELS, then every model of OPENROUTER_MODELS.
+# /google (Google Search) never uses it: it has its own key, its own models and no fallback.
+_AI_CHAIN_PROVIDERS = ("gemini", "openrouter")
+
+def _parse_ai_chain(raw: str) -> list[tuple[str, str]]:
+    steps: list[tuple[str, str]] = []
+    for item in (raw or "").split(","):
+        item = item.strip().strip("'\"")
+        if not item:
+            continue
+        provider, sep, model = item.partition(":")  # the model may contain ":" (e.g. ":free")
+        provider = provider.strip().lower()
+        model = model.strip()
+        if provider == "gemini":
+            model = model.removeprefix("models/").strip("/")
+        if not sep or provider not in _AI_CHAIN_PROVIDERS or not model:
+            logging.getLogger("webpreview_bot").warning(
+                f"Ignoring invalid AI_CHAIN entry '{item[:80]}' (expected provider:model, provider one of {', '.join(_AI_CHAIN_PROVIDERS)})")
+            continue
+        steps.append((provider, model))
+    return steps
+
+AI_CHAIN = _parse_ai_chain(os.environ.get("AI_CHAIN", ""))
+# Cooldown of a failed model in chain mode: overload (5xx) is short, a timeout or a rate limit is longer
+AI_COOLDOWN_5XX = 90
+AI_COOLDOWN_TIMEOUT = 300
+AI_COOLDOWN_RATE_LIMIT = 3600
+
 # OpenRouter fallback (opt-in via env), queried after all Gemini models fail
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip().strip("'\"")
 _DEFAULT_OPENROUTER_MODELS = "nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3-super-120b-a12b:free,qwen/qwen3.8-27b:free,google/gemma-4-31b-it:free,dots-studio/dots-3-note-preview:free,openrouter/free"
 OPENROUTER_MODELS = [m.strip().strip("'\"") for m in (os.environ.get("OPENROUTER_MODELS") or _DEFAULT_OPENROUTER_MODELS).split(",") if m.strip()]
 # Total seconds the OpenRouter fallback chain may spend
-OPENROUTER_TIME_BUDGET = 60
+OPENROUTER_TIME_BUDGET = _env_int("OPENROUTER_TIME_BUDGET", 60, 5, 600)
+# Extra tokens added to every OpenRouter request on top of the answer limit, for models that reason before answering
+OPENROUTER_EXTRA_TOKENS = _env_int("OPENROUTER_EXTRA_TOKENS", 2048, 0, 16384)
+_OPENROUTER_COOLDOWNS: dict[str, float] = {}
 # openrouter/free can route to moderation classifiers that answer "User Safety: safe" instead of the question
 _OPENROUTER_REJECT_MODEL_RE = re.compile(r"safety|guard", re.IGNORECASE)
 
@@ -1107,13 +1152,84 @@ def _call_gemini_api(
     if not _ai_available() or (not prompt and not target_media_bytes):
         return None
 
-    if GEMINI_API_KEY:
-        res_text = _call_gemini_models(prompt, max_tokens, temperature, target_media_bytes, target_media_mime, for_ai)
-        if res_text:
-            return res_text
-    if OPENROUTER_API_KEY:
-        return _call_openrouter_api(prompt, max_tokens, temperature, target_media_bytes, target_media_mime)
-    return None
+    trace: list[tuple[str, str, str]] = []
+    state = _new_ai_state()
+    answer = None
+    if AI_CHAIN:
+        answer = _run_ai_chain(AI_CHAIN, prompt, max_tokens, temperature, target_media_bytes, target_media_mime, for_ai, trace, state)
+    else:
+        if GEMINI_API_KEY:
+            answer = _call_gemini_models(prompt, max_tokens, temperature, target_media_bytes, target_media_mime, for_ai, trace=trace, state=state)
+        if not answer and OPENROUTER_API_KEY:
+            answer = _call_openrouter_api(prompt, max_tokens, temperature, target_media_bytes, target_media_mime, trace=trace, state=state)
+        answer = answer or state["partial"]
+    _report_ai_trace(trace, bool(answer), bool(AI_CHAIN))
+    return answer or None
+
+def _new_ai_state() -> dict:
+    """Per-request state shared by all steps: consecutive Gemini timeouts, the one allowed retry with a larger
+    output limit (so a request makes at most one call more than the chain lists), and the best cut-off answer."""
+    return {"timeouts": 0, "retried": False, "partial": None}
+
+def _format_ai_trace(trace: list[tuple[str, str, str]], answered: bool) -> str:
+    """One line: who answered, and which steps failed or were skipped, and why. Model names only, no user text."""
+    ok = next((f"{p}:{m}" for p, m, o in trace if o == "ok"), None)
+    bad = [f"{p}:{m}={o}" for p, m, o in trace if o != "ok"]
+    head = f"answered by {ok}" if ok else "no answer"
+    return head + (f"; not used: {', '.join(bad)}" if bad else "")
+
+def _report_ai_trace(trace: list[tuple[str, str, str]], answered: bool, chain_mode: bool) -> None:
+    """Logs one INFO line per request and stores success/failure per model (one connection for all rows)."""
+    if not trace:
+        return
+    logger.info(("AI chain (AI_CHAIN): " if chain_mode else "AI chain (default): ") + _format_ai_trace(trace, answered))
+    # skipped steps (no key, audio, cooldown, budget) never reached the provider, so they are not counted as failures
+    rows = [(p, m, o) for p, m, o in trace if o not in _AI_NOT_TRIED]
+    if rows:
+        try:
+            database.log_ai_chain(rows)
+        except Exception as e:
+            logger.warning(f"Could not store AI chain stats: {e}")
+
+_AI_NOT_TRIED = ("no_key", "cooldown", "unsupported_media", "budget", "timeouts_in_row")
+
+def _retry_budget(current: int) -> int:
+    return min(current * 2, AI_RETRY_MAX_TOKENS)
+
+def _ai_media_is_heavy(media_bytes: bytes | None, mime: str) -> bool:
+    return bool(media_bytes) and mime.startswith(("video/", "application/pdf"))
+
+def _run_ai_chain(chain, prompt, max_tokens, temperature, media_bytes, media_mime, for_ai, trace, state):
+    """Runs the AI_CHAIN steps in order. Consecutive steps of one provider are sent as one group.
+    Each provider has one time budget per request (Gemini GEMINI_TIME_BUDGET, OpenRouter OPENROUTER_TIME_BUDGET),
+    a model in cooldown is skipped without waiting, and no step is tried more than once."""
+    gemini_deadline = None
+    openrouter_deadline = None
+    for provider, group in itertools.groupby(chain, key=lambda step: step[0]):
+        models = [m for _, m in group]
+        if provider == "gemini":
+            if not GEMINI_API_KEY:
+                trace.extend(("gemini", m, "no_key") for m in models)
+                continue
+            if gemini_deadline is None:
+                heavy = _ai_media_is_heavy(media_bytes, media_mime)
+                gemini_deadline = time.time() + (GEMINI_HEAVY_TIME_BUDGET if heavy else GEMINI_TIME_BUDGET)
+            answer = _call_gemini_models(prompt, max_tokens, temperature, media_bytes, media_mime, for_ai,
+                                         deadline=gemini_deadline, models=models, trace=trace, state=state)
+        else:
+            if not OPENROUTER_API_KEY:
+                trace.extend(("openrouter", m, "no_key") for m in models)
+                continue
+            if media_bytes and not media_mime.startswith("image/"):
+                trace.extend(("openrouter", m, "unsupported_media") for m in models)
+                continue
+            if openrouter_deadline is None:
+                openrouter_deadline = time.time() + OPENROUTER_TIME_BUDGET
+            answer = _call_openrouter_api(prompt, max_tokens, temperature, media_bytes, media_mime,
+                                          deadline=openrouter_deadline, models=models, trace=trace, state=state)
+        if answer:
+            return answer
+    return state["partial"]
 
 def _trim_incomplete_sentence(res_text: str) -> str:
     if not res_text.rstrip().endswith(('.', '!', '?', '"', "'", ')', '»', '”')):
@@ -1259,14 +1375,31 @@ def _call_gemini_models(
     key_tag: str = "",
     deadline: float | None = None,
     search: bool = False,
+    models: list[str] | None = None,
+    trace: list | None = None,
+    state: dict | None = None,
 ) -> str | None:
-    """key_tag separates the cooldowns of the /google key ("search:") from the main key (""), so a limit on one key never blocks the other.
+    """models (AI_CHAIN mode) is an explicit list of steps: no fallback to other models, a model in cooldown is skipped
+    at once, and a 5xx cooldown is short. state shares the timeout counter between groups of one request.
+    trace collects (provider, model, outcome) for the one-line log and the stats table.
+    key_tag separates the cooldowns of the /google key ("search:") from the main key (""), so a limit on one key never blocks the other.
     search=True is the /google mode: only the google_search tool, a longer time budget, sources appended to the answer."""
     api_key = api_key or GEMINI_API_KEY
     now = time.time()
-    chain = (GEMINI_SEARCH_MODELS or GEMINI_MODELS) if search else GEMINI_MODELS
+    strict = models is not None
+    cooldown_5xx = AI_COOLDOWN_5XX if strict else 300
+    if trace is None:
+        trace = []
+    if state is None:
+        state = _new_ai_state()
+    budgets: dict[str, int] = {}
+    chain = models if strict else ((GEMINI_SEARCH_MODELS or GEMINI_MODELS) if search else GEMINI_MODELS)
     active_models = [m for m in chain if _GEMINI_MODEL_COOLDOWNS.get(key_tag + m, 0) <= now]
-    if not active_models:
+    if strict:
+        trace.extend(("gemini", m, "cooldown") for m in chain if m not in active_models)
+        if not active_models:
+            return None
+    elif not active_models:
         active_models = list(chain)
 
     # Gemma cannot use Google Search: asking it would give an unsearched answer under a "Google" label
@@ -1276,7 +1409,10 @@ def _call_gemini_models(
     # When media (image or audio) is present, only query multimodal models (skip text-only Gemma models)
     if target_media_bytes:
         mm_active = [m for m in active_models if not m.startswith("gemma-")]
-        if mm_active:
+        if strict:
+            trace.extend(("gemini", m, "unsupported_media") for m in active_models if m.startswith("gemma-"))
+            active_models = mm_active
+        elif mm_active:
             active_models = mm_active
         else:
             active_models = [m for m in GEMINI_MODELS if not m.startswith("gemma-")]
@@ -1285,7 +1421,6 @@ def _call_gemini_models(
     heavy = bool(target_media_bytes) and target_media_mime.startswith(("video/", "application/pdf"))
     if deadline is None:
         deadline = time.time() + (GEMINI_SEARCH_TIME_BUDGET if search else (GEMINI_HEAVY_TIME_BUDGET if heavy else GEMINI_TIME_BUDGET))
-    timeouts_in_row = 0
     # Gemma models take no tools. When a model or key rejects the tools, the same model is retried
     # at once without them, so a free-tier key (no Search) never knocks the model out of the chain.
     tools_cfg = [{"google_search": {}}] if search else ([{name: {}} for name in GEMINI_TOOLS] if for_ai else [])
@@ -1299,10 +1434,12 @@ def _call_gemini_models(
         model_name, tools_on = queue.pop(0)
         remaining = deadline - time.time()
         if remaining < 3:
-            logger.warning(f"Gemini time budget ({GEMINI_TIME_BUDGET:.0f}s) exhausted before '{model_name}', giving up on Gemini.")
+            logger.warning(f"Gemini time budget exhausted before '{model_name}', giving up on Gemini.")
+            trace.extend(("gemini", m, "budget") for m, _ in [(model_name, 0)] + queue)
             break
-        if timeouts_in_row >= GEMINI_MAX_TIMEOUTS:
-            logger.warning(f"Gemini timed out {timeouts_in_row} times in a row, skipping the rest of the chain.")
+        if state["timeouts"] >= GEMINI_MAX_TIMEOUTS:
+            logger.warning(f"Gemini timed out {state['timeouts']} times in a row, skipping the rest of the chain.")
+            trace.extend(("gemini", m, "timeouts_in_row") for m, _ in [(model_name, 0)] + queue)
             break
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
         
@@ -1324,13 +1461,15 @@ def _call_gemini_models(
             }],
             "generationConfig": {
                 "temperature": temperature,
-                "maxOutputTokens": max_tokens
+                "maxOutputTokens": budgets.get(model_name, max_tokens)
             }
         }
         if tools_on:
             payload["tools"] = tools_cfg
         if search and GEMINI_SEARCH_THINKING:
             payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": GEMINI_SEARCH_THINKING}
+        elif AI_THINKING and not search and not model_name.startswith("gemma-"):
+            payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": AI_THINKING}
         
         try:
             database.log_api_call("gemini")
@@ -1345,12 +1484,30 @@ def _call_gemini_models(
             )
             with _urlopen(req, timeout=min(40 if search else (60 if heavy else 20), remaining)) as resp:
                 body = json.loads(_read_api(resp).decode('utf-8'))
-                timeouts_in_row = 0
+                state["timeouts"] = 0
                 candidates = body.get("candidates", [])
                 if candidates:
                     parts = candidates[0].get("content", {}).get("parts", [])
                     # Thinking models (e.g. Gemma 4) return their reasoning as separate parts flagged "thought"
                     res_text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                    if not search and candidates[0].get("finishReason") == "MAX_TOKENS":
+                        cur_max = budgets.get(model_name, max_tokens)
+                        usage = body.get("usageMetadata") or {}
+                        logger.warning(
+                            f"Gemini model '{model_name}' hit its output limit (finishReason=MAX_TOKENS, maxOutputTokens={cur_max}, "
+                            f"prompt_tokens={usage.get('promptTokenCount')}, output_tokens={usage.get('candidatesTokenCount')}, "
+                            f"thought_tokens={usage.get('thoughtsTokenCount')}, answer_chars={len(res_text)})")
+                        if res_text and not state["partial"]:
+                            state["partial"] = AIText(_trim_incomplete_sentence(res_text), model_name)
+                        if not state["retried"] and _retry_budget(cur_max) > cur_max:
+                            state["retried"] = True
+                            budgets[model_name] = _retry_budget(cur_max)
+                            trace.append(("gemini", model_name, "truncated" if res_text else "empty_limit"))
+                            queue.insert(0, (model_name, tools_on))
+                            continue
+                        if not res_text:
+                            trace.append(("gemini", model_name, "empty_limit"))
+                            continue
                     if res_text:
                         res_text = _trim_incomplete_sentence(res_text)
                         if search:
@@ -1358,7 +1515,9 @@ def _call_gemini_models(
                         answer = AIText(res_text, model_name)
                         if search:
                             answer.usage = _extract_google_usage(body, candidates[0])
+                        trace.append(("gemini", model_name, "ok"))
                         return answer
+                trace.append(("gemini", model_name, "empty"))
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
@@ -1370,6 +1529,7 @@ def _call_gemini_models(
                 _GEMINI_TOOLS_BACKOFF[key_tag + model_name] = time.time() + 3600
                 queue.insert(0, (model_name, False))
                 continue
+            trace.append(("gemini", model_name, f"http_{e.code}"))
             if key_tag and e.code in (401, 402, 403):
                 logger.warning(f"Gemini /google key rejected (HTTP {e.code}), e.g. credits depleted. /google is paused for 1 hour. Details: {err_body[:200]}")
                 _GEMINI_KEY_BACKOFF[key_tag] = time.time() + 3600
@@ -1379,8 +1539,8 @@ def _call_gemini_models(
                 _GEMINI_MODEL_COOLDOWNS[key_tag + model_name] = time.time() + 3600
                 continue
             elif e.code in (503, 500, 502, 504):
-                logger.warning(f"Gemini API model '{model_name}' unavailable or high demand (HTTP {e.code}). Placing on 5-minute cooldown and falling back...")
-                _GEMINI_MODEL_COOLDOWNS[key_tag + model_name] = time.time() + 300
+                logger.warning(f"Gemini API model '{model_name}' unavailable or high demand (HTTP {e.code}). Placing on {'5-minute' if cooldown_5xx == 300 else f'{cooldown_5xx}-second'} cooldown and falling back...")
+                _GEMINI_MODEL_COOLDOWNS[key_tag + model_name] = time.time() + cooldown_5xx
                 continue
             elif e.code == 404:
                 logger.error(f"Gemini API model '{model_name}' not found (HTTP 404). Placing on 24-hour cooldown. Details: {err_body}")
@@ -1393,7 +1553,10 @@ def _call_gemini_models(
             logger.warning(f"Gemini API call timed out or failed for model '{model_name}': {e}. Placing on 5-minute cooldown and falling back...")
             _GEMINI_MODEL_COOLDOWNS[key_tag + model_name] = time.time() + 300
             if isinstance(e, TimeoutError) or "timed out" in str(e):
-                timeouts_in_row += 1
+                state["timeouts"] += 1
+                trace.append(("gemini", model_name, "timeout"))
+            else:
+                trace.append(("gemini", model_name, "error"))
             continue
 
     return None
@@ -1404,10 +1567,26 @@ def _call_openrouter_api(
     temperature: float,
     target_media_bytes: bytes | None,
     target_media_mime: str,
+    deadline: float | None = None,
+    models: list[str] | None = None,
+    trace: list | None = None,
+    state: dict | None = None,
 ) -> str | None:
-    """Invokes OpenRouter chat completions (OpenAI-compatible) as the last-resort fallback. Images only, no audio."""
+    """Invokes OpenRouter chat completions (OpenAI-compatible). Images only, no audio.
+    Without `models` it is the old last-resort fallback (OPENROUTER_MODELS, each tried twice, no cooldowns).
+    With `models` (AI_CHAIN mode) each step is tried once, a model in cooldown is skipped at once, and failures set a cooldown."""
+    strict = models is not None
+    if trace is None:
+        trace = []
+    if state is None:
+        state = _new_ai_state()
+    budgets: dict[str, int] = {}
     if target_media_bytes and not target_media_mime.startswith("image/"):
         logger.warning(f"OpenRouter fallback skipped: media type '{target_media_mime}' is not supported.")
+        trace.extend(("openrouter", m, "unsupported_media") for m in (models if strict else OPENROUTER_MODELS))
+        return None
+    if strict and _GEMINI_KEY_BACKOFF.get("openrouter:", 0) > time.time():
+        trace.extend(("openrouter", m, "cooldown") for m in models)
         return None
 
     if target_media_bytes:
@@ -1420,21 +1599,35 @@ def _call_openrouter_api(
 
     # openrouter/free may route to a reasoning model that burns the whole token budget on thinking,
     # so keep reasoning short, add headroom, and retry an empty answer once (it is re-routed each time)
-    attempts = [m for m in OPENROUTER_MODELS for _ in range(2)]
+    if strict:
+        now = time.time()
+        attempts = [m for m in models if _OPENROUTER_COOLDOWNS.get(m, 0) <= now]
+        trace.extend(("openrouter", m, "cooldown") for m in models if m not in attempts)
+    else:
+        attempts = [m for m in OPENROUTER_MODELS for _ in range(2)]
     failed: set[str] = set()
-    deadline = time.time() + OPENROUTER_TIME_BUDGET
-    for model_name in attempts:
+    if deadline is None:
+        deadline = time.time() + OPENROUTER_TIME_BUDGET
+
+    def _fail(model_name: str, outcome: str, cooldown: float = 0) -> None:
+        failed.add(model_name)
+        trace.append(("openrouter", model_name, outcome))
+        if strict and cooldown:
+            _OPENROUTER_COOLDOWNS[model_name] = time.time() + cooldown
+
+    for i, model_name in enumerate(attempts):
         if model_name in failed:
             continue
         remaining = deadline - time.time()
         if remaining < 3:
             logger.warning(f"OpenRouter time budget ({OPENROUTER_TIME_BUDGET}s) exhausted before '{model_name}'.")
+            trace.extend(("openrouter", m, "budget") for m in dict.fromkeys(attempts[i:]) if m not in failed)
             break
         payload = {
             "model": model_name,
             "messages": [{"role": "user", "content": content}],
             "temperature": temperature,
-            "max_tokens": max_tokens + 2048,
+            "max_tokens": budgets.get(model_name, max_tokens) + OPENROUTER_EXTRA_TOKENS,
             "reasoning": {"effort": "low", "exclude": True},
         }
         try:
@@ -1453,13 +1646,34 @@ def _call_openrouter_api(
                 body = json.loads(_read_api(resp).decode('utf-8'))
             choices = body.get("choices") or []
             res_text = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+            if choices and choices[0].get("finish_reason") == "length":
+                cur_max = budgets.get(model_name, max_tokens)
+                usage = body.get("usage") or {}
+                logger.warning(
+                    f"OpenRouter model '{body.get('model') or model_name}' hit its output limit (finish_reason=length, "
+                    f"max_tokens={cur_max + OPENROUTER_EXTRA_TOKENS}, prompt_tokens={usage.get('prompt_tokens')}, "
+                    f"completion_tokens={usage.get('completion_tokens')}, answer_chars={len(res_text)})")
+                if res_text and not state["partial"] and not _OPENROUTER_REJECT_MODEL_RE.search(body.get("model") or ""):
+                    state["partial"] = AIText(_trim_incomplete_sentence(res_text), body.get("model") or model_name)
+                if not state["retried"] and _retry_budget(cur_max) > cur_max:
+                    state["retried"] = True
+                    budgets[model_name] = _retry_budget(cur_max)
+                    trace.append(("openrouter", model_name, "truncated" if res_text else "empty_limit"))
+                    attempts.insert(i + 1, model_name)
+                    continue
+                if not res_text:
+                    trace.append(("openrouter", model_name, "empty_limit"))
+                    continue
             if res_text and _OPENROUTER_REJECT_MODEL_RE.search(body.get("model") or ""):
                 logger.warning(f"OpenRouter routed '{model_name}' to classifier '{body.get('model')}', discarding: {res_text[:100]}")
+                trace.append(("openrouter", model_name, "rejected"))
                 continue
             if res_text:
                 logger.info(f"OpenRouter fallback answered via '{body.get('model', model_name)}'")
+                trace.append(("openrouter", model_name, "ok"))
                 return AIText(_trim_incomplete_sentence(res_text), body.get("model") or model_name)
             logger.warning(f"OpenRouter model '{model_name}' returned an empty response: {str(body)[:300]}")
+            trace.append(("openrouter", model_name, "empty"))
             continue
         except urllib.error.HTTPError as e:
             err_body = ""
@@ -1469,11 +1683,18 @@ def _call_openrouter_api(
                 pass
             logger.warning(f"OpenRouter HTTP Error {e.code} for model '{model_name}'. Details: {err_body[:500]}")
             if e.code in (401, 402):
+                trace.append(("openrouter", model_name, f"http_{e.code}"))
+                if strict:
+                    # the key is rejected or out of credit: every model fails the same way, so pause the provider
+                    _GEMINI_KEY_BACKOFF["openrouter:"] = time.time() + AI_COOLDOWN_TIMEOUT
+                    trace.extend(("openrouter", m, "cooldown") for m in dict.fromkeys(attempts[i + 1:]) if m not in failed and m != model_name)
                 return None
-            failed.add(model_name)
+            _fail(model_name, f"http_{e.code}",
+                  AI_COOLDOWN_5XX if e.code >= 500 else (86400 if e.code == 404 else (AI_COOLDOWN_RATE_LIMIT if e.code == 429 else AI_COOLDOWN_5XX)))
         except Exception as e:
             logger.warning(f"OpenRouter call timed out or failed for model '{model_name}': {e}")
-            failed.add(model_name)
+            timed_out = isinstance(e, TimeoutError) or "timed out" in str(e)
+            _fail(model_name, "timeout" if timed_out else "error", AI_COOLDOWN_TIMEOUT)
 
     return None
 
@@ -1497,7 +1718,7 @@ def _summarize_text_with_gemini(text: str, title: str | None = None, target_lang
             return cached
         database.log_cache_event("tldr", False)
 
-    truncated = clean_text[:20000]
+    truncated = clean_text[:AI_SUMMARY_CONTEXT_CHARS]
     if lang_str in ("AUTO", ""):
         lang_str = "the language of the text"
         
@@ -1508,14 +1729,14 @@ def _summarize_text_with_gemini(text: str, title: str | None = None, target_lang
             "Cover the main event, key details, and why it matters. Do not include introductory words or meta-commentary, output the summary directly:\n\n"
             f"{title_prefix}{truncated}"
         )
-        max_tokens = 2048
+        max_tokens = AI_SHORT_SUMMARY_TOKENS
     else:
         prompt = (
             f"Summarize the key points of the following text in 2-3 informative paragraphs (or key bullet points) in {lang_str}. "
             "Provide a comprehensive overview covering what happened, key points, and context. Do not include meta-commentary, output the summary text directly:\n\n"
             f"{title_prefix}{truncated}"
         )
-        max_tokens = 4096
+        max_tokens = AI_SUMMARY_TOKENS
 
     res_text = _call_gemini_api(prompt, max_tokens=max_tokens, temperature=0.3)
     if res_text and cache_key:
@@ -1564,7 +1785,7 @@ def _summarize_audio_with_gemini(
 
     res_text = _call_gemini_api(
         prompt,
-        max_tokens=4096,
+        max_tokens=AI_SUMMARY_TOKENS,
         temperature=0.3,
         media_bytes=audio_bytes,
         media_mime=audio_mime,

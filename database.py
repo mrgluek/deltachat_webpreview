@@ -158,6 +158,18 @@ def init_db():
             )
         ''')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_google_usage_created_at ON google_usage(created_at)')
+
+        # Success/failure of every AI model the chain actually called (one row per call), to compute each model's share
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS ai_chain_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at INTEGER DEFAULT (strftime('%s','now')),
+                provider TEXT,
+                model TEXT,
+                outcome TEXT
+            )
+        ''')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_ai_chain_log_created_at ON ai_chain_log(created_at)')
         
         # Cache hit/miss log table for tracking cache performance
         cursor.execute('''
@@ -442,6 +454,8 @@ def cleanup_old_records(retention_days: int = 30) -> dict[str, int]:
             # Cost history is tiny and the monthly search quota needs it, so it is kept for 400 days
             cursor.execute("DELETE FROM google_usage WHERE created_at < ?", (now - 400 * 86400,))
             cleaned["google_usage"] = cursor.rowcount
+            cursor.execute("DELETE FROM ai_chain_log WHERE created_at < ?", (now - 90 * 86400,))
+            cleaned["ai_chain_log"] = cursor.rowcount
             conn.commit()
         finally:
             conn.close()
@@ -517,6 +531,32 @@ def log_google_usage(model: str, prompt_tokens: int, output_tokens: int, thought
                 (model or "", int(prompt_tokens or 0), int(output_tokens or 0), int(thought_tokens or 0), int(search_queries or 0))
             )
             conn.commit()
+        finally:
+            conn.close()
+
+def log_ai_chain(rows: list[tuple[str, str, str]]):
+    """Stores (provider, model, outcome) of one answer's calls with a single connection. Outcome is "ok" or a failure reason."""
+    if not rows:
+        return
+    with _lock:
+        conn = _connect()
+        try:
+            conn.executemany(
+                "INSERT INTO ai_chain_log (created_at, provider, model, outcome) "
+                "VALUES (CAST(strftime('%s','now') AS INTEGER), ?, ?, ?)", rows)
+            conn.commit()
+        finally:
+            conn.close()
+
+def get_ai_chain_stats(since_ts: int) -> list[tuple]:
+    """Rows (provider, model, outcome, count) since a Unix time, for the share of each model."""
+    with _lock:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "SELECT provider, model, outcome, COUNT(*) FROM ai_chain_log WHERE created_at >= ? "
+                "GROUP BY provider, model, outcome ORDER BY provider, model, outcome", (int(since_ts),))
+            return cur.fetchall()
         finally:
             conn.close()
 

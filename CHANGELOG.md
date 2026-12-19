@@ -4,6 +4,11 @@ All notable changes to the Delta Chat WebPreview Bot will be documented in this 
 
 ## [Unreleased]
 
+## [2.34.1] - 2026-12-19
+
+### Changed
+- **Delta Chat Core 2.71.0**: `deltachat-rpc-server` is pinned to 2.71.0 (was 2.66.0). The removed API fields (`show_padlock`, `is_encrypted`, `is_key_contact`, `Mailinglist`) are not used by the bot. Checked with the real 2.71.0 wheel: the full unit suite passes (586 tests, one proxy-fallback test needs a working DNS for `kkinstagram.com` and fails only on the test machine), and `serve` starts, creates an account on a chatmail relay and begins listening.
+
 ## [2.34.0] - 2026-12-07
 
 ### Added

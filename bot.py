@@ -4987,6 +4987,7 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
             is_invidious = True
     except Exception:
         pass
+    known_invidious = is_invidious
 
     # First attempt with standard User-Agent
     html_head = None
@@ -5079,10 +5080,9 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
         if jina_warning:
             warning = jina_warning
 
-    if is_invidious:
+    if is_invidious and not known_invidious:
         try:
-            if not database.add_invidious_domain(domain):
-                logger.warning(f"Not saving Invidious domain {domain}: too many already registered")
+            _note_invidious_domain(domain)
         except Exception as db_err:
             logger.warning(f"Failed to save Invidious domain {domain} to config: {db_err}")
 
@@ -7932,6 +7932,28 @@ def preview_exclusions_command(bot, accid, event):
     except Exception as e:
         _send(bot, accid, msg.chat_id, f"❌ Failed to list exclusions: {e}")
 
+# Off: a page that describes itself as an Invidious front-end is treated as one, but its domain is only
+# suggested in /invidious_list; the administrator adds it with /invidious_add. On: it is added at once.
+INVIDIOUS_AUTO_LEARN = _env_bool("INVIDIOUS_AUTO_LEARN", False)
+MAX_INVIDIOUS_SUGGESTIONS = 20
+_invidious_seen: collections.OrderedDict[str, None] = collections.OrderedDict()  # since the last start
+_invidious_seen_lock = threading.Lock()
+
+
+def _note_invidious_domain(domain: str):
+    if INVIDIOUS_AUTO_LEARN:
+        if not database.add_invidious_domain(domain):
+            logger.warning(f"Not saving Invidious domain {domain}: too many already registered")
+        return
+    if not re.fullmatch(r"[a-z0-9.-]{1,253}(:\d{1,5})?", domain):
+        return
+    with _invidious_seen_lock:
+        _invidious_seen.pop(domain, None)
+        _invidious_seen[domain] = None
+        while len(_invidious_seen) > MAX_INVIDIOUS_SUGGESTIONS:
+            _invidious_seen.popitem(last=False)
+
+
 def _clean_domain(domain_or_url: str) -> str:
     """Clean a domain input, extracting it from a full URL if necessary."""
     val = domain_or_url.strip()
@@ -8024,13 +8046,17 @@ def invidious_list_command(bot, accid, event):
 
     try:
         domains = database.list_invidious_domains()
-        if not domains:
-            _send(bot, accid, msg.chat_id, "No custom Invidious domains registered.")
-            return
-
-        reply = "📺 **Registered Invidious Domains:**\n\n"
-        for idx, dom in enumerate(domains, 1):
-            reply += f"{idx}. `{dom}`\n"
+        if domains:
+            reply = "📺 **Registered Invidious Domains:**\n\n"
+            for idx, dom in enumerate(domains, 1):
+                reply += f"{idx}. `{dom}`\n"
+        else:
+            reply = "No custom Invidious domains registered.\n"
+        with _invidious_seen_lock:
+            seen = [dom for dom in _invidious_seen if _clean_domain(dom) not in domains]
+        if seen:
+            reply += "\nSeen since the last start, not registered:\n"
+            reply += "".join(f"• `/invidious_add {dom}`\n" for dom in seen)
         _send(bot, accid, msg.chat_id, reply)
     except Exception as e:
         logger.error(f"Failed to list Invidious domains: {e}")

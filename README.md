@@ -208,6 +208,14 @@ Although we recommend using `/addtransport` in chat, you can also add a backup r
 
 ## Development & Testing
 
+Build inputs are pinned: the base image by digest (`Dockerfile`), the workflow actions by commit, and every Python package with its hash in `requirements.txt`. To change a dependency, edit `requirements.in` and regenerate:
+
+```bash
+uv pip compile --universal --python-version 3.11 --generate-hashes --no-strip-extras requirements.in -o requirements.txt
+```
+
+Add `--upgrade` to move everything to the newest allowed versions. New releases of packages and of the base image are no longer picked up by a rebuild alone.
+
 The repository ships with a comprehensive `tests/` directory with `unittest` suites:
 
 | File | What it covers |

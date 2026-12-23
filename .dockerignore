@@ -10,3 +10,12 @@ webpreview/
 docker-compose.yml
 CHANGELOG.md
 README.md
+# settings and keys (and their backup copies), tests and tool files are not part of the image
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.bak
+**/*.env.bak*
+tests/
+.pi/

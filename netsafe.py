@@ -2,6 +2,7 @@
 
 Everything that fetches an address chosen by a chat user goes through here:
 
+* ``url_host``: the one reading of a URL's host, used for checks and for choosing a proxy.
 * ``ip_is_blocked`` / ``static_host_blocked``: which destinations are never allowed
   (private, loopback, link-local, CGNAT 100.64.0.0/10, Docker and every other non-global range,
   IPv4-mapped / NAT64 / 6to4 forms of those).
@@ -10,6 +11,8 @@ Everything that fetches an address chosen by a chat user goes through here:
   rebinding cannot swap the address). A DNS error blocks the request (fail closed). TLS still
   uses the original host name for SNI and certificate checks.
 * ``read_limited``: read a response body with a byte cap and a wall-clock deadline.
+* ``ProxyHTTPHandler`` / ``ProxyHTTPSHandler``: for requests through a configured proxy; the
+  host is resolved and validated here and the proxy is asked to CONNECT to that address.
 * ``SafeProxy``: a tiny local forward proxy (CONNECT and plain HTTP GET) that applies the
   same rules; used for the monolith subprocess, which fetches page assets by itself.
 """
@@ -17,6 +20,7 @@ import base64
 import http.client
 import ipaddress
 import logging
+import re
 import select
 import socket
 import socketserver
@@ -115,6 +119,27 @@ def static_host_blocked(host: str | None, block_example: bool = True) -> bool:
             return True
         return False
     return ip_is_blocked(ip)
+
+
+def url_host(url: str) -> str | None:
+    """Host of an http(s) URL (lowercase, no port, brackets or trailing dot), or None for a URL
+    the bot does not accept: another scheme, user:password@, a backslash, an encoded or control
+    character in the host part, a bad port."""
+    if "\\" in url or any(c in url for c in "\t\r\n"):
+        return None
+    try:
+        u = urllib.parse.urlsplit(url.strip())
+        netloc = u.netloc
+        if u.scheme not in ("http", "https") or "@" in netloc or "%" in netloc:
+            return None
+        if any(c.isspace() or c < " " or c == "\x7f" for c in netloc):
+            return None
+        if ("[" in netloc or "]" in netloc) and not re.fullmatch(r"\[[^\[\]]+\](:\d*)?", netloc):
+            return None
+        u.port  # raises ValueError for a bad port
+    except ValueError:
+        return None
+    return (u.hostname or "").rstrip(".") or None
 
 
 # DNS ---------------------------------------------------------------------------------------
@@ -235,6 +260,12 @@ def connect_validated(host: str, port: int, timeout=None, source_address=None) -
             if sock is not None:
                 sock.close()
     raise last_err or BlockedAddressError(f"cannot connect to {host}")
+
+
+def checked_address(host: str, port: int) -> str:
+    """One validated address of host, IPv4 first (a proxy may have no IPv6 route)."""
+    addrs = resolve_public(host, port)
+    return next((ip for family, ip in addrs if family == socket.AF_INET), addrs[0][1])
 
 
 def safe_create_connection(address, timeout=None, source_address=None):
@@ -380,6 +411,37 @@ SafeHTTPConnection, SafeHTTPSConnection = _make_connection_classes(safe_create_c
 DeadlineHTTPConnection, DeadlineHTTPSConnection = _make_connection_classes(deadline_create_connection)
 
 
+class _TunnelToCheckedAddress:
+    """For a connection to a configured proxy: CONNECT names the validated address of the target, so
+    the proxy does not look the name up. TLS (SNI, certificate) and the Host header keep the name."""
+
+    def connect(self):
+        if not self._tunnel_host:
+            raise BlockedAddressError("a proxy is used through CONNECT only")
+        # before the connection to the proxy is opened (cached, so the early URL check is not repeated)
+        self._checked = checked_address(self._tunnel_host, self._tunnel_port)
+        super().connect()
+
+    def _tunnel(self):
+        name, headers = self._tunnel_host, self._tunnel_headers
+        address = f"[{self._checked}]" if ":" in self._checked else self._checked
+        self._tunnel_host = address
+        if "Host" in headers:  # Python 3.12+ adds it to CONNECT
+            self._tunnel_headers = {**headers, "Host": f"{address}:{self._tunnel_port}"}
+        try:
+            super()._tunnel()
+        finally:
+            self._tunnel_host, self._tunnel_headers = name, headers
+
+
+class PinnedHTTPConnection(_TunnelToCheckedAddress, DeadlineHTTPConnection):
+    pass
+
+
+class PinnedHTTPSConnection(_TunnelToCheckedAddress, DeadlineHTTPSConnection):
+    pass
+
+
 class SafeHTTPHandler(urllib.request.HTTPHandler):
     def http_open(self, req):
         return self.do_open(SafeHTTPConnection, req)
@@ -390,15 +452,32 @@ class SafeHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(SafeHTTPSConnection, req, context=self._context)
 
 
-class DeadlineHTTPHandler(urllib.request.HTTPHandler):
-    """For requests that go to a configured proxy: no address check on the proxy, deadlines only."""
+def _tunnel_plain_request(req):
+    """Turn the "GET http://name/..." that ProxyHandler prepares for a plain http request into a
+    tunneled request like an https one: CONNECT, then "GET /..." with Host: name."""
+    host = url_host(req.full_url)
+    if not host:
+        raise BlockedAddressError("URL not accepted")
+    u = urllib.parse.urlsplit(req.full_url)
+    req._tunnel_host = f"[{host}]:{u.port or 80}" if ":" in host else f"{host}:{u.port or 80}"
+    req.selector = (u.path or "/") + (("?" + u.query) if u.query else "")
+
+
+class ProxyHTTPHandler(urllib.request.HTTPHandler):
+    """For openers with a ProxyHandler. A request it did not proxy (no_proxy) is checked like a direct one."""
     def http_open(self, req):
-        return self.do_open(DeadlineHTTPConnection, req)
+        if req.has_proxy():
+            _tunnel_plain_request(req)
+        return self.do_open(PinnedHTTPConnection if req._tunnel_host else SafeHTTPConnection, req)
 
 
-class DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+class ProxyHTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, req):
-        return self.do_open(DeadlineHTTPSConnection, req, context=self._context)
+        if req.has_proxy():  # a plain http URL and an https:// proxy setting
+            _tunnel_plain_request(req)
+            return self.do_open(PinnedHTTPConnection, req)
+        return self.do_open(PinnedHTTPSConnection if req._tunnel_host else SafeHTTPSConnection, req,
+                            context=self._context)
 
 
 # Bodies ------------------------------------------------------------------------------------

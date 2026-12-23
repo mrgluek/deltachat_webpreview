@@ -170,7 +170,10 @@ class Deadlines(unittest.TestCase):
                 pass
         threading.Thread(target=tarpit, daemon=True).start()
         self.addCleanup(lambda: (stop.set(), srv.close()))
-        opener = urllib.request.build_opener(netsafe.DeadlineHTTPHandler)
+        class Handler(urllib.request.HTTPHandler):  # deadlines only, the server is on loopback
+            def http_open(self, req):
+                return self.do_open(netsafe.DeadlineHTTPConnection, req)
+        opener = urllib.request.build_opener(Handler)
         t0 = time.monotonic()
         with netsafe.limits(header=1.5, total=5):
             try:

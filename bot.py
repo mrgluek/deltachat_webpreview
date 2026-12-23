@@ -447,11 +447,8 @@ def _should_use_proxy(url: str) -> bool:
     if not PROXY_URL:
         return False
     try:
-        parsed = urllib.parse.urlparse(url)
-        domain = parsed.netloc.lower()
-        if ":" in domain:
-            domain = domain.split(":")[0]
-            
+        domain = netsafe.url_host(url) or ""
+
         # Jina requests are handled separately via JINA_PROXY_URL, never via PROXY_URL
         if domain == "r.jina.ai":
             return False
@@ -499,13 +496,10 @@ def _is_internal_or_invalid_url(url: str, resolve: bool = True) -> bool:
     refusal and not the security boundary.
     """
     try:
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme.lower() not in ("http", "https"):
-            return True
-        host = parsed.hostname
+        host = netsafe.url_host(url)
         if not host:
             return True
-        _ = parsed.port  # raises ValueError for a bad port
+        parsed = urllib.parse.urlparse(url)
         if netsafe.static_host_blocked(host):
             return True
         if resolve:
@@ -539,14 +533,15 @@ urllib.request.install_opener(urllib.request.build_opener(
     SafeRedirectHandler, netsafe.SafeHTTPHandler, netsafe.SafeHTTPSHandler))
 
 def _proxy_opener(proxy_handler):
-    """Opener for requests that go through a configured proxy: redirect checks and wall-clock deadlines."""
+    """Opener for requests that go through a configured proxy: redirect checks, wall-clock deadlines,
+    and CONNECT to the address validated here (see netsafe.ProxyHTTPHandler)."""
     return urllib.request.build_opener(proxy_handler, SafeRedirectHandler,
-                                       netsafe.DeadlineHTTPHandler, netsafe.DeadlineHTTPSHandler)
+                                       netsafe.ProxyHTTPHandler, netsafe.ProxyHTTPSHandler)
 
 
 def _check_proxied_target(url: str):
-    """The proxy resolves the name itself, so the connection cannot be pinned; at least refuse names
-    that resolve (here) to a private address, and fail closed on DNS errors."""
+    """Refuse a target before the proxy is tried (no direct retry either): fail closed on DNS errors.
+    The connection through the proxy is checked and pinned again in netsafe, redirects included."""
     if _is_internal_or_invalid_url(url):
         raise urllib.error.URLError(netsafe.BlockedAddressError(f"blocked destination {redact_url(url)}"))
 
@@ -557,7 +552,8 @@ def _copy_req(req_or_url):
         return urllib.request.Request(
             req_or_url.full_url,
             data=req_or_url.data,
-            headers=dict(req_or_url.header_items())
+            # the request's own headers only: proxy settings belong to the opener that adds them
+            headers={k: v for k, v in req_or_url.header_items() if not k.lower().startswith("proxy-")}
         )
     return req_or_url
 
@@ -568,17 +564,14 @@ def _urlopen(req_or_url, timeout=None):
     Enforces SSRF validation against internal targets on redirects.
     """
     url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else req_or_url
-    try:
-        parsed = urllib.parse.urlparse(url)
-        domain = parsed.netloc.lower()
-        if ":" in domain:
-            domain = domain.split(":")[0]
-    except Exception:
-        domain = ""
+    domain = netsafe.url_host(url)
+    if not domain:
+        raise urllib.error.URLError(netsafe.BlockedAddressError(f"URL not accepted: {redact_url(url)}"))
 
     # Jina AI Reader requests
     if domain == "r.jina.ai":
         if JINA_PROXY_URL:
+            _check_proxied_target(url)
             logger.info(f"Routing Jina request for {url} through Jina proxy: {redact_url(JINA_PROXY_URL)}")
             proxy_handler = urllib.request.ProxyHandler({'http': JINA_PROXY_URL, 'https': JINA_PROXY_URL})
             opener = _proxy_opener(proxy_handler)
@@ -600,8 +593,7 @@ def _urlopen(req_or_url, timeout=None):
         custom_og_host = ""
         if OGINSTAGRAM_HOST:
             try:
-                parsed_og = urllib.parse.urlparse(OGINSTAGRAM_HOST if "://" in OGINSTAGRAM_HOST else f"http://{OGINSTAGRAM_HOST}")
-                custom_og_host = (parsed_og.netloc or parsed_og.path).split(":")[0].lower()
+                custom_og_host = netsafe.url_host(OGINSTAGRAM_HOST if "://" in OGINSTAGRAM_HOST else f"http://{OGINSTAGRAM_HOST}") or ""
             except Exception:
                 pass
 
@@ -2566,13 +2558,10 @@ def _is_valid_image_url(image_url: str | None, resolve: bool = False) -> bool:
         return False
 
     try:
-        parsed = urllib.parse.urlparse(url_clean)
-        if parsed.scheme.lower() not in ("http", "https"):
-            return False
-        host = parsed.hostname
+        host = netsafe.url_host(url_clean)
         if not host:
             return False
-        _ = parsed.port
+        parsed = urllib.parse.urlparse(url_clean)
         if netsafe.static_host_blocked(host, block_example=False):
             return False
         if resolve:
@@ -3715,10 +3704,7 @@ def _monolith_upstream_proxy(url: str | None) -> str | None:
     """Proxy the local filtering proxy should chain to for this top-level URL (kept from before)."""
     if not url:
         return None
-    try:
-        domain = urllib.parse.urlparse(url).netloc.lower().split(":")[0]
-    except Exception:
-        domain = ""
+    domain = netsafe.url_host(url) or ""
     if domain == "r.jina.ai":
         return JINA_PROXY_URL or None
     if _should_use_proxy(url):

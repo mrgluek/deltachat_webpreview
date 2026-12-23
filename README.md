@@ -141,7 +141,7 @@ The bot fetches addresses chosen by chat members, so the fetching code is built 
 - **Sizes:** pages are read up to 2 MB, images up to 10 MB and 40 megapixels (animations over 60 frames keep their first frame), API answers up to 4 MB, `/download` up to 50 MB; every fetch also has a total deadline.
 - **Work:** the limits in the table above cap concurrent jobs, hourly heavy jobs, archive submissions, Jina calls and the disk the cache may use. A page can make the bot fetch at most 30 images.
 - **Admin:** once an admin fingerprint is stored, only that key is admin; the address counts only until a fingerprint is stored.
-- **Container:** runs as the unprivileged user `app` (uid 10001) with a read-only root file system, all capabilities dropped, `no-new-privileges`, and a pinned SHA-256 for the monolith binary. The entrypoint starts as root only to `chown` `./data` and `./webpreview` to uid 10001 on the first start after an upgrade (a one-time change of the owner of those host directories), then drops privileges.
+- **Container:** runs as the unprivileged user `app` (uid 10001) with a read-only root file system, all capabilities dropped, `no-new-privileges`, and a pinned SHA-256 for the monolith binary. The entrypoint starts as root only to `chown` `./data` and `./webpreview` to uid 10001 on the first start after an upgrade (a one-time change of the owner of those host directories), then drops privileges. Both directories and the files in them are readable by that user only (modes 0700 / 0600, set at every start); a backup job on the host has to run as root or as uid 10001.
 - `/archive` keeps the page's own JavaScript on purpose; open archives only if you trust them as much as the page.
 
 ## Commands

@@ -23,6 +23,10 @@ from deltachat2 import EventType
 from deltachat2.events import RawEvent
 from deltabot_cli import BotCli
 
+# Databases, account keys and cache files are for the bot's own user. Set before `database` creates
+# its file; the core's RPC server inherits it.
+os.umask(0o077)
+
 import database
 import dc_fingerprint
 import netsafe

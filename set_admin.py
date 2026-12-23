@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
+import os
 import sys
+
+os.umask(0o077)  # as in bot.py
+
 import database
 
 def main():

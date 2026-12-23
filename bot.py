@@ -196,6 +196,21 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
 
 # /ai limits: characters of article/quoted text sent as context, and the Gemini output cap
 # (thinking models spend part of it on reasoning, so very low values give empty answers)
+def _env_bool(name: str, default: bool) -> bool:
+    """A yes/no setting; anything that is neither keeps the default."""
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+# /archive and /previewjs: keep the saved page from loading anything from the internet when it is
+# opened, and keep or drop its JavaScript.
+ARCHIVE_ISOLATE = _env_bool("ARCHIVE_ISOLATE", True)
+ARCHIVE_JAVASCRIPT = _env_bool("ARCHIVE_JAVASCRIPT", True)
+
 AI_CONTEXT_CHARS = _env_int("AI_CONTEXT_CHARS", 16000, 1000, 200000)
 AI_MAX_OUTPUT_TOKENS = _env_int("AI_MAX_OUTPUT_TOKENS", 4096, 512, 16384)
 # Output limits of the other requests (thinking models spend part of the limit on reasoning, so keep headroom: Gemini 4 Hydrogen
@@ -5575,7 +5590,8 @@ def _monolith_command(args: list) -> list:
 def _run_monolith_job(url: str, output_path: str) -> tuple[int | None, str]:
     """Run monolith for /archive (with one retry for Anubis pages) from a worker thread."""
     def run(user_agent):
-        cmd = _monolith_command(["-e", "-t", "60", "-u", user_agent, url, "-o", output_path])
+        options = (["-I"] if ARCHIVE_ISOLATE else []) + ([] if ARCHIVE_JAVASCRIPT else ["-j"])
+        cmd = _monolith_command(["-e", *options, "-t", "60", "-u", user_agent, url, "-o", output_path])
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
@@ -5909,7 +5925,7 @@ def _handle_preview_command(bot, accid, event, mode: str):
               "Usage:\n"
               "• `/preview <url>` — Save page (compressed reader-mode, recommended)\n"
               "• `/webxdc <url>` — Save page as a WebXDC app 📱\n"
-              "• `/archive <url>` — Save page (full monolith with JS enabled)\n"
+              f"• `/archive <url>` — Save page (full monolith {'with JS enabled' if ARCHIVE_JAVASCRIPT else 'without JavaScript'})\n"
               "• Reply `/preview`, `/webxdc` or `/archive` to another message containing a link.")
         return
 
@@ -7468,7 +7484,7 @@ def get_help_text(bot, accid, from_id):
         f"**Commands:**\n"
         f"/preview <url> — Generate compressed reader-mode page (recommended)\n"
         f"/webxdc <url> — Generate WebXDC app from webpage 📱\n"
-        f"/archive <url> — Generate full page archive (with JS enabled)\n"
+        f"/archive <url> — Generate full page archive ({'with JS enabled' if ARCHIVE_JAVASCRIPT else 'without JavaScript'})\n"
         f"/tldr [url] — Generate AI summary of article, quoted text, or voice message ⚡\n"
         f"/ai [text] — Ask AI a question, transcribe voice, or analyze photo 🤖\n"
         f"/google <question> — Answer from live Google Search results 🔎\n"

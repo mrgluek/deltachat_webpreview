@@ -7326,13 +7326,10 @@ def download_command(bot, accid, event):
               "• Reply `/download` to another message containing a link.")
         return
 
-    # Spawn thread to run in background
-    t = threading.Thread(
-        target=_do_download, 
-        args=(bot, accid, msg.chat_id, msg.id, msg.from_id, url), 
-        daemon=True
-    )
-    t.start()
+    # Run in the background, within the global limits
+    _start_job_or_react(bot, accid, msg.id, _do_download,
+                        (bot, accid, msg.chat_id, msg.id, msg.from_id, url),
+                        user_id=msg.from_id, chat_id=msg.chat_id, heavy=True)
 
 @dc_cli.on(events.NewMessage(pattern=r"(?i)^/webpreview(?:@\w+)?(?:\s|$)", is_bot=None))
 def webpreview_command(bot, accid, event):

@@ -4,6 +4,9 @@ All notable changes to the Delta Chat WebPreview Bot will be documented in this 
 
 ## [Unreleased]
 
+### Changed
+- **Stricter URL handling for proxied requests.** Links with `user:password@` or a backslash are not accepted. An HTTP proxy is now used through `CONNECT` for plain `http` links as well; a proxy that does not allow `CONNECT` on port 80 is skipped for them (direct connection).
+
 ## [2.34.1] - 2026-12-19
 
 ### Changed

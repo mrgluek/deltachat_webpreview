@@ -116,6 +116,7 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `JINA_QUEUE_WAIT_SECONDS` | How long a Jina call waits for a free `JINA_MAX_CONCURRENT` slot before it fails (the user can retry). `0` = fail at once. Invalid or negative: default; capped at `JINA_TIMEOUT_SECONDS`. A failed wait is not counted in the Jina budget and caches nothing. | `5` |
 | `WEB_JOB_SLOTS` | Automatic link previews and direct image links that run at the same time. | `4` |
 | `MAX_IMAGE_PIXELS` | Largest image the bot decodes (width x height), against decompression bombs and for peak memory: one job needs about 4 bytes per pixel, twice at the resize step. Larger images get no preview, except JPEGs (camera photos), which are decoded at 1/2, 1/4 or 1/8 size when that fits. Invalid: default; out of range: clamped to `4000000`-`100000000`. | `20000000` |
+| `MAX_PROGRESSIVE_JPEG_PIXELS` | Largest progressive (multi-scan) JPEG. The decoder holds the whole picture for these (2 to 8 bytes per pixel), whatever size the output is. | `25000000` |
 | `MONOLITH_SLOTS` | `/archive` and `/previewjs` runs (monolith processes) at the same time. | `1` |
 | `MONOLITH_MEMORY_MB` | Memory one monolith run may allocate; a page that needs more fails with an error instead of taking the container down. `0` = no limit. | `1024` |
 | `JOB_QUEUE_LIMIT` | Running plus waiting jobs per pool (auto, heavy, archive); further requests get a ⏱ reaction instead of piling up. | `24` |

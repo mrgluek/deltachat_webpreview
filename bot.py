@@ -658,6 +658,10 @@ DOWNLOAD_DEADLINE = 180.0              # seconds for one /download file
 # allowed 40 MP (about 320 MB per job); 20 MP lets 8 jobs share the 2 GB container.
 MAX_IMAGE_PIXELS = _env_int("MAX_IMAGE_PIXELS", 20_000_000, 4_000_000, 100_000_000)
 MAX_JPEG_SOURCE_PIXELS = 200_000_000    # a JPEG may be this large in the header if draft() can reduce it
+# A progressive (or otherwise multi-scan) JPEG is different: the decoder holds every coefficient of the
+# full picture, 2 to 8 bytes per pixel, even when draft() reduces the output. So its limit is much lower
+# than MAX_JPEG_SOURCE_PIXELS: 25 MP is about 200 MB for one job, and several jobs run at once.
+MAX_MULTISCAN_JPEG_PIXELS = _env_int("MAX_PROGRESSIVE_JPEG_PIXELS", 25_000_000, 4_000_000, MAX_JPEG_SOURCE_PIXELS)
 MAX_ANIMATION_PIXELS = 200_000_000      # width x height x frames of one animation
 MAX_ANIMATION_FRAMES = 60               # more frames than this: only the first frame is kept
 # Pillow's WebP encoder takes all frames as a list, so every resized frame is held until the file is
@@ -695,16 +699,61 @@ def _read_api(response) -> bytes:
     return data
 
 
+class ImageTooLarge(ValueError):
+    """An image over the pixel limits."""
+
+
+def _jpeg_needs_full_buffer(fp) -> bool:
+    """True when the decoder has to hold the whole picture at once: a progressive JPEG, or a
+    sequential one written as several scans. Read from the marker segments, skipping what libjpeg
+    skips; a header that cannot be followed counts as True."""
+    fp.seek(0)
+    if fp.read(2) != b"\xff\xd8":
+        return True
+    components = 0
+    while True:
+        byte = fp.read(1)
+        while byte and byte != b"\xff":
+            byte = fp.read(1)
+        while byte == b"\xff":
+            byte = fp.read(1)
+        if not byte:
+            return True
+        marker = byte[0]
+        if marker in (0x00, 0x01) or 0xD0 <= marker <= 0xD8:  # no segment follows
+            continue
+        length = int.from_bytes(fp.read(2), "big")
+        if length < 2 or marker in (0xC2, 0xC6, 0xCA, 0xCE):  # progressive start of frame
+            return True
+        if marker == 0xDA:  # start of the first scan
+            scanned = fp.read(1)
+            return not scanned or scanned[0] < components
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):  # start of frame
+            segment = fp.read(length - 2)
+            if len(segment) < 6:
+                return True
+            components = segment[5]
+        else:
+            fp.seek(length - 2, 1)
+
+
 def _open_image(source) -> "Image.Image":
     """Open image bytes (or a path) and refuse images over MAX_IMAGE_PIXELS before any pixel is decoded.
 
     A JPEG over the limit is reduced to 1/2, 1/4 or 1/8 by the decoder (Image.draft) when that gets it
     under the limit; img.original_size then holds the real dimensions. Every other format is refused.
+    A multi-scan JPEG over MAX_MULTISCAN_JPEG_PIXELS is refused as well. Refusals raise ImageTooLarge.
     """
     img = Image.open(io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source)
     try:
         w, h = img.size
         img.original_size = (w, h)
+        if w * h > MAX_MULTISCAN_JPEG_PIXELS and img.format in ("JPEG", "MPO"):
+            position = img.fp.tell()
+            buffered = _jpeg_needs_full_buffer(img.fp)
+            img.fp.seek(position)
+            if buffered:
+                raise ImageTooLarge(f"progressive image too large to process ({w}x{h} pixels)")
         if w * h > MAX_IMAGE_PIXELS and w * h <= MAX_JPEG_SOURCE_PIXELS and img.format in ("JPEG", "MPO"):
             for scale in (2, 4, 8):
                 if -(-w // scale) * -(-h // scale) <= MAX_IMAGE_PIXELS:
@@ -712,7 +761,7 @@ def _open_image(source) -> "Image.Image":
                     break  # draft() may pick a smaller scale or none: the size is checked below
         rw, rh = img.size
         if rw * rh > MAX_IMAGE_PIXELS:
-            raise ValueError(f"image too large to process ({w}x{h} pixels)")
+            raise ImageTooLarge(f"image too large to process ({w}x{h} pixels)")
     except Exception:
         img.close()
         raise
@@ -2144,7 +2193,12 @@ def _is_image_url(url: str) -> bool:
         pass
     return False
 
-def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tuple[int, int, bool]:
+# Formats saved as animations. Frames of other multi-picture files (MPO, TIFF) are separate pictures
+# of any size, so only the first one is used.
+_ANIMATION_FORMATS = ("GIF", "WEBP", "PNG")
+
+
+def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80, still: bool = False) -> tuple[int, int, bool]:
     """
     Resizes (max_dim on longer side) and saves a PIL Image as WebP to dest (filepath or BytesIO).
     Preserves animation if the source image is an animated GIF/WebP.
@@ -2162,9 +2216,10 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
             new_height = max_dim
             new_width = int(orig_width * (max_dim / orig_height))
 
-    n_frames = getattr(img, "n_frames", 1)
+    animatable = not still and getattr(img, "format", None) in _ANIMATION_FORMATS
+    n_frames = getattr(img, "n_frames", 1) if animatable else 1
     # Animations with too many frames would need n_frames * pixels of memory: keep the first frame only
-    is_animated = (getattr(img, "is_animated", False) and 1 < n_frames <= MAX_ANIMATION_FRAMES
+    is_animated = (animatable and getattr(img, "is_animated", False) and 1 < n_frames <= MAX_ANIMATION_FRAMES
                    and orig_width * orig_height <= MAX_ANIMATION_FRAME_PIXELS
                    and orig_width * orig_height * n_frames <= MAX_ANIMATION_PIXELS)
 
@@ -2181,6 +2236,12 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
         frames = []
         durations = []
         for frame in ImageSequence.Iterator(img):
+            if frame.size != (orig_width, orig_height):
+                # A GIF frame larger than the screen makes the canvas grow. Its pixels are not decoded
+                # yet: start again from the file and keep the first frame only.
+                img.fp.seek(0)
+                with Image.open(img.fp) as first:
+                    return _save_image_as_webp(first, dest, max_dim, quality, still=True)
             dur = frame.info.get("duration", 100)
             durations.append(dur if isinstance(dur, int) and dur > 0 else 100)
 
@@ -2209,7 +2270,7 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
             method=4,
         )
     else:
-        if getattr(img, "n_frames", 1) > 1:
+        if n_frames > 1:
             img.seek(0)
         f = img
         if new_width != orig_width or new_height != orig_height:
@@ -5085,6 +5146,10 @@ def _download_cached_image(image_url: str, urlhash: str) -> str | None:
         comp_size_str = _format_size(os.path.getsize(cached_path))
         logger.info(f"Compressed OG image to WebP (animated={is_anim}): {width}x{height} -> {new_w}x{new_h} ({orig_size_str} -> {comp_size_str})")
         return cached_path
+    except (ImageTooLarge, Image.DecompressionBombError) as too_large:
+        # not stored as it came either: the core would have to decode it
+        logger.warning(f"No preview image from {image_url}: {too_large}")
+        return None
     except Exception as pillow_err:
         logger.warning(f"Pillow image compression failed: {pillow_err}. Falling back to original bytes.")
         try:

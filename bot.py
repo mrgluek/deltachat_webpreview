@@ -875,6 +875,12 @@ def _get_int_field(obj, *keys) -> int | None:
             return int(val)
     return None
 
+def _download_pending(msg) -> bool:
+    """True while the core still has to fetch (part of) the message."""
+    raw = getattr(msg, "download_state", None) if not isinstance(msg, dict) else msg.get("download_state")
+    return isinstance(raw, str) and raw.lower() in ("available", "inprogress")
+
+
 def _download_and_read_media_file(bot, accid, msg, timeout: float = 30.0) -> tuple[bytes | None, str | None, str | None]:
     """Ensures a message's attachment (image or audio) is downloaded and reads its bytes.
     Returns: (data, mime, media_type) where media_type is 'image', 'audio', or None.
@@ -914,6 +920,8 @@ def _download_and_read_media_file(bot, accid, msg, timeout: float = 30.0) -> tup
             aud_mime = _detect_audio_mime(data, str(file_path), declared_mime=declared_mime)
             if aud_mime:
                 return data, aud_mime, "audio"
+            if data and not _download_pending(msg):
+                return None, None, None  # the whole file is here and is of another type
         except MediaTooLargeError:
             raise
         except Exception as e:
@@ -990,6 +998,8 @@ def _download_and_read_media_file(bot, accid, msg, timeout: float = 30.0) -> tup
                 aud_mime = _detect_audio_mime(data, str(cur_path), declared_mime=cur_dec_mime or declared_mime)
                 if aud_mime:
                     return data, aud_mime, "audio"
+                if data and not _download_pending(curr_msg):
+                    break  # the whole file is here and is of another type: waiting will not change it
 
             raw_cur_ds = getattr(curr_msg, "download_state", None) if not isinstance(curr_msg, dict) else curr_msg.get("download_state")
             cur_d_state = raw_cur_ds.lower() if isinstance(raw_cur_ds, str) else ""
@@ -6629,13 +6639,16 @@ def _handle_tldr_command(bot, accid, event):
                             user_id=msg.from_id, chat_id=msg.chat_id)
         return
 
-    # Check for audio / voice message attachment or quote/reply
+    # Attachments are downloaded and read by a job: waiting for one must not hold the event thread
+    _start_job_or_react(bot, accid, msg.id, _do_tldr_attachment_or_text, (bot, accid, msg, payload),
+                        user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
+
+def _do_tldr_attachment_or_text(bot, accid, msg, payload: str):
+    """/tldr without a link: a voice message or audio first, else the quoted or given text."""
     try:
         audio_bytes, audio_mime = _extract_audio_from_msg_or_quote(bot, accid, msg)
         if audio_bytes:
-            _start_job_or_react(bot, accid, msg.id, _do_tldr_audio,
-                                (bot, accid, msg.chat_id, msg.id, msg.from_id, audio_bytes, audio_mime or "audio/ogg", payload or None),
-                                user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
+            _do_tldr_audio(bot, accid, msg.chat_id, msg.id, msg.from_id, audio_bytes, audio_mime or "audio/ogg", payload or None)
             return
     except MediaTooLargeError:
         _react(bot, accid, msg.id, "❌")
@@ -6661,9 +6674,7 @@ def _handle_tldr_command(bot, accid, event):
             _send(bot, accid, msg.chat_id, "❌ Message is too short to summarize (minimum 50 characters).")
             return
 
-        _start_job_or_react(bot, accid, msg.id, _do_tldr_text,
-                            (bot, accid, msg.chat_id, msg.id, msg.from_id, clean_text),
-                            user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
+        _do_tldr_text(bot, accid, msg.chat_id, msg.id, msg.from_id, clean_text)
         return
 
     _send(bot, accid, msg.chat_id,

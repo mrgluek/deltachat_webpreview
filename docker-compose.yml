@@ -30,6 +30,7 @@ services:
       - DB_PATH=/app/data/webpreview.db
       - TZ=UTC
       - ALLOWED_BOT_EMAILS=${ALLOWED_BOT_EMAILS:-}
+      - ADMIN_INIT_TOKEN=${ADMIN_INIT_TOKEN:-}
       - KARAKEEP_URL=${KARAKEEP_URL:-}
       - KARAKEEP_API_KEY=${KARAKEEP_API_KEY:-}
       - KARAKEEP_TAGS=${KARAKEEP_TAGS:-}

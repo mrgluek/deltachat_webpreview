@@ -15,6 +15,7 @@ import urllib.request
 import urllib.parse
 import urllib.error
 import hashlib
+import hmac
 import ipaddress
 import socket
 
@@ -61,6 +62,10 @@ DC_CONTACT_ID_SELF = 1
 _user_rate_limits: dict[int, float] = {}
 _rate_limit_lock = threading.Lock()
 RATE_LIMIT_SECONDS = 15
+
+# A fixed token for /initadmin (at least 8 characters). Empty: a random one is made and logged.
+ADMIN_INIT_TOKEN = os.environ.get("ADMIN_INIT_TOKEN", "").strip()
+ADMIN_INIT_TOKEN_MIN_CHARS = 8
 
 # Cache settings
 CACHE_DIR = os.path.join("data", "cache")
@@ -3405,9 +3410,8 @@ def _forget_admin_cache():
 def _is_dc_admin(bot, accid, contact_id) -> bool:
     """Check if the given contact is the bot administrator.
 
-    With a stored admin fingerprint only the fingerprint counts, so a message that merely
-    claims the admin's address (another key) is not admin. The address alone is used only until
-    a fingerprint is stored; the first time the admin's key is seen it is then stored.
+    Only the key fingerprint counts, never the address: without a stored fingerprint there is no
+    admin until one is claimed with /initadmin or entered with set_admin.py.
     The answer is cached for a minute per contact: this runs for almost every message.
     """
     if contact_id <= 9:  # System contacts are never admin
@@ -3431,20 +3435,6 @@ def _is_dc_admin_uncached(bot, accid, contact_id) -> bool:
         if admin_fp:
             c_fp = _get_contact_fingerprint(bot, accid, contact_id)
             return bool(c_fp) and admin_fp.upper() in c_fp.upper().split(',')
-
-        # No fingerprint stored yet: fall back to the address, and pin the key now
-        admin_email = database.get_config("admin_dc_email")
-        if not admin_email:
-            return False
-        contact = bot.rpc.get_contact(accid, contact_id)
-        sender_email = contact.address
-        if sender_email and admin_email.lower().strip() == sender_email.lower().strip():
-            c_fp = _get_contact_fingerprint(bot, accid, contact_id, contact=contact)
-            if c_fp:
-                first_fp = c_fp.split(',')[0]
-                database.set_admin_fingerprint(first_fp)
-                logger.info(f"Automatically upgraded admin {admin_email} with fingerprint {first_fp[-8:]}")
-            return True
     except Exception as e:
         logger.error(f"Critical error in admin check: {e}")
     return False
@@ -7497,8 +7487,8 @@ def get_help_text(bot, accid, from_id):
     admin_fp = database.get_admin_fingerprint()
     is_actually_admin = _is_dc_admin(bot, accid, from_id)
     
-    if not admin_email:
-        help_text += "\n/initadmin — Claim bot ownership\n"
+    if not admin_fp:
+        help_text += "\n/initadmin <token> — Claim bot ownership (the token is in the bot's log)\n"
     elif is_actually_admin:
         fp_suffix = f" ({admin_fp[-8:].upper()})" if admin_fp else ""
         help_text += f"\n👑 **Admin:** `{admin_email}`{fp_suffix}\n"
@@ -7809,6 +7799,24 @@ def rmtransport_command(bot, accid, event):
         logger.error(f"Failed to remove transport: {e}")
         _send(bot, accid, msg.chat_id, "❌ Failed to remove transport. Check server logs for details.")
 
+def _admin_claim_token() -> str:
+    if ADMIN_INIT_TOKEN:
+        if len(ADMIN_INIT_TOKEN) >= ADMIN_INIT_TOKEN_MIN_CHARS:
+            return ADMIN_INIT_TOKEN
+        logger.warning(f"ADMIN_INIT_TOKEN is shorter than {ADMIN_INIT_TOKEN_MIN_CHARS} characters and is not used")
+    return database.get_or_create_admin_token()
+
+
+def _announce_admin_claim():
+    """Log how to claim the bot while no admin fingerprint is stored."""
+    if database.get_admin_fingerprint():
+        return
+    address = database.get_config("admin_dc_email")
+    if address:
+        logger.warning(f"An admin address ({address}) is stored without a key fingerprint: the address alone gives no admin rights")
+    logger.warning(f"No administrator. To claim the bot, send it this in a private chat: /initadmin {_admin_claim_token()}")
+
+
 @dc_cli.on(events.NewMessage(command="/initadmin"))
 def initadmin_command(bot, accid, event):
     msg = event.msg
@@ -7816,27 +7824,32 @@ def initadmin_command(bot, accid, event):
         _send(bot, accid, msg.chat_id, "❌ For security reasons, /initadmin can only be used in a private 1:1 chat with the bot.")
         return
 
-    admin_email = database.get_config("admin_dc_email")
-    admin_fp = database.get_admin_fingerprint()
-
-    if admin_email or admin_fp:
+    if database.get_admin_fingerprint():
         _send(bot, accid, msg.chat_id, "❌ Admin is already set. Use `set_admin.py` on the server to change.")
+        return
+
+    given = (event.payload or "").strip()
+    if not given or not hmac.compare_digest(given.encode("utf-8"), _admin_claim_token().encode("utf-8")):
+        _announce_admin_claim()  # the operator finds it in the log, also after a reset
+        _send(bot, accid, msg.chat_id,
+              "❌ Send `/initadmin <token>`. The token is in the bot's log on the server; `set_admin.py` prints it too.")
         return
 
     contact = bot.rpc.get_contact(accid, msg.from_id)
     email = contact.address
-    database.set_config("admin_dc_email", email)
-    _forget_admin_cache()
-
     fp = _get_contact_fingerprint(bot, accid, msg.from_id, contact=contact)
-    if fp:
-        first_fp = fp.split(',')[0]
-        database.set_admin_fingerprint(first_fp)
+    if not fp:
         _send(bot, accid, msg.chat_id,
-              f"✅ You are now the admin!\n\nEmail: `{email}`\nFingerprint: `{first_fp[-8:]}`")
-    else:
-        _send(bot, accid, msg.chat_id,
-              f"✅ You are now the admin!\n\nEmail: `{email}`\n⚠️ Fingerprint not available yet (will be used after key exchange).")
+              "❌ Your key is not known to the bot yet. Add the bot with its invite link or QR code, then send the command again.")
+        return
+
+    first_fp = fp.split(',')[0]
+    database.set_config("admin_dc_email", email)
+    database.set_admin_fingerprint(first_fp)
+    database.set_config("admin_init_token", "")
+    _forget_admin_cache()
+    _send(bot, accid, msg.chat_id,
+          f"✅ You are now the admin!\n\nEmail: `{email}`\nFingerprint: `{first_fp[-8:]}`")
 
 @dc_cli.on(events.NewMessage(command="/preview_exclude"))
 def preview_exclude_command(bot, accid, event):
@@ -8527,9 +8540,9 @@ def on_start(bot, args):
     # Show configured admin and transports
     admin_email = database.get_config("admin_dc_email")
     admin_fp = database.get_admin_fingerprint()
-    if admin_email:
-        fp_suffix = f" ({admin_fp[-8:].upper()})" if admin_fp else ""
-        print(f"Bot Administrator: {admin_email}{fp_suffix}")
+    if admin_email and admin_fp:
+        print(f"Bot Administrator: {admin_email} ({admin_fp[-8:].upper()})")
+    _announce_admin_claim()
     
     try:
         transports = bot.rpc.list_transports(accid)

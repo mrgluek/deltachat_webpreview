@@ -1,5 +1,6 @@
 import os
 import time
+import secrets
 import sqlite3
 import threading
 
@@ -253,6 +254,14 @@ def get_admin_fingerprint() -> str | None:
 def set_admin_fingerprint(fp: str):
     """Set the admin DC fingerprint."""
     set_config("admin_dc_fingerprint", fp)
+
+def get_or_create_admin_token() -> str:
+    """The token /initadmin asks for while no admin fingerprint is stored; kept until it is used."""
+    token = get_config("admin_init_token")
+    if not token:
+        token = secrets.token_hex(8)
+        set_config("admin_init_token", token)
+    return token
 
 def add_preview_log(chat_id: int, from_id: int, url: str, title: str, filesize: int, with_js: bool):
     """Record a preview generation in the history."""

@@ -15,7 +15,7 @@ Delta Chat bot designed to save web pages as complete, single self-contained HTM
 - 💬 **Quote Reply Parsing:** Reply with `/preview` or `/archive` (without a URL) to any message containing links, and the bot will automatically extract and capture the first link in the quoted text.
 - ⏱️ **Rate Limiting:** Protects against abuse by rate-limiting regular users (15-second debounce) while allowing admins unlimited generations.
 - 🔄 **Multiple Mail Relays:** Supports multiple mail servers. Relay selection and failover are handled by the Delta Chat core (2.61+), which sends via the newest relay first and falls back to the next one if a relay is unreachable.
-- 🛡️ **Secure Administration:** Claim ownership with `/initadmin`. Admins bypass rate limits and have exclusive control over relays and statistics.
+- 🛡️ **Secure Administration:** Claim ownership with `/initadmin <token>`; the administrator is recognised by the key fingerprint. Admins bypass rate limits and have exclusive control over relays and statistics.
 - 🧹 **Automatic Cache Rotation & Efficiency Tracking:** Keeps disk usage low by automatically purging compiled HTML cache previews, banners, and AI summaries older than 24 hours. Tracks granular cache hits and misses in SQLite across OG cards, reader files, and AI summaries, reporting real-time cache efficiency and hit ratios via `/stats`.
 - 💾 **Direct File Downloads:** Automatically detects URLs pointing to document files (PDF, EPUB, DjVu, MS Office, LibreOffice, plain text/data files). Instead of attempting an HTML preview, the bot offers a `/download` command in groups or directly downloads/attaches the file in private chats (up to 50 MB limits, with chunked streaming).
 - 🤖 **Jina.ai Fallback Support:** Integrated Jina AI Reader (`r.jina.ai`) to resolve webpage titles, preview banners, and markdown-to-HTML text contents if the target site blocks standard user agents or readability parser fails to extract meaningful data (e.g. on anti-bot challenge pages), displaying a `🤖🌐` prefix. When Reader is requested, the bot checks the configured API key balance in a background thread, so the reply is not delayed, at most once an hour and privately warns the administrator in Delta Chat below 1,000,000 tokens. HTTP 402 (Payment Required) triggers a separate warning. Each warning is limited to once every 24 hours, with cooldowns persisted across restarts; there is no background polling. It automatically filters boilerplate navigation, ads, and footers, and strips tracking pixels/broken images to preserve privacy and presentation.
@@ -46,7 +46,7 @@ Delta Chat bot designed to save web pages as complete, single self-contained HTM
    docker compose run --rm webpreview_bot python bot.py init DCACCOUNT:server.tld
    ```
 
-   The admin can be set on the server (`docker compose run --rm webpreview_bot python set_admin.py`, see [Admin Management](#admin-management)) or later inside the bot chat with the `/initadmin` command.
+   The admin can be set on the server (`docker compose run --rm webpreview_bot python set_admin.py`, see [Admin Management](#admin-management)) or later inside the bot chat with the `/initadmin <token>` command.
 
 3. **Start the Bot:**
 
@@ -60,7 +60,7 @@ Delta Chat bot designed to save web pages as complete, single self-contained HTM
    *Updates:* run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v2.17.1` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` pings a healthcheck on start, success and failure.
 
 4. **Claim Admin Ownership:**
-   Send `/initadmin` to the bot in a private message to become the administrator.
+   While the bot has no administrator, its log shows a line with `/initadmin <token>` (`docker compose logs webpreview_bot | grep initadmin`). Send that line to the bot in a private message to become the administrator. Set `ADMIN_INIT_TOKEN` in `.env` to choose the token yourself.
 
 ## Configuration
 
@@ -71,6 +71,7 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `DISPLAY_NAME` | Custom display name for the Delta Chat bot profile. | `WebPreview Bot` |
 | `STATUS_TEXT` | Custom bio/status description for the Delta Chat bot profile. | `I generate single-file HTML web previews in chats and groups...` |
 | `ALLOWED_BOT_EMAILS` | Comma-separated list of allowed bot emails. | *(Empty)* |
+| `ADMIN_INIT_TOKEN` | Token for `/initadmin` while there is no administrator, at least 8 characters. Empty: a random one is written to the log. | *(Empty)* |
 | `OGINSTAGRAM_HOST` | Hostname of the [OGInstagram](https://github.com/seirenkr/OGInstagram) proxy instance for Instagram post/reel/profile embeds. It may be on a private address (a container next to the bot): then the bot's Instagram lookups and the pictures the instance names reach that host and port, directly; links sent by users to it are refused like any private address. | `oginstagram.com` |
 | `JINA_API_KEY` | Optional API Key for Jina Reader (`r.jina.ai`) to raise rate limits (from 20 req/min to 500+). | *(Empty)* |
 | `JINA_PROXY_URL` | Optional dedicated proxy server URL for routing Jina Reader requests (if unset, Jina queries run directly). | *(Empty)* |
@@ -144,7 +145,7 @@ The bot fetches addresses chosen by chat members, so the fetching code is built 
 - **Proxied domains (`PROXY_DOMAINS`):** the bot fetches the page itself through `PROXY_URL` and extracts text locally with readability; Jina is only a fallback, through the separate `JINA_CRAWL_PROXY_URL`. Every configured proxy is used through `CONNECT` to the address the bot resolved (TLS and the `Host` header keep the name), so an HTTP proxy must allow `CONNECT`, on port 80 too for plain `http` links; where it refuses, the bot connects directly. Links with `user:password@` or a backslash are not accepted.
 - **Sizes:** pages are read up to 2 MB, images up to 10 MB and 40 megapixels (animations over 60 frames keep their first frame), API answers up to 4 MB, `/download` up to 50 MB; every fetch also has a total deadline.
 - **Work:** the limits in the table above cap concurrent jobs, hourly heavy jobs, archive submissions, Jina calls and the disk the cache may use. A page can make the bot fetch at most 30 images.
-- **Admin:** once an admin fingerprint is stored, only that key is admin; the address counts only until a fingerprint is stored.
+- **Admin:** only the stored key fingerprint is admin, never an address. While none is stored, the bot is claimed with `/initadmin <token>` (the token is in the log, or `ADMIN_INIT_TOKEN`). `set_admin.py` needs a fingerprint to set an admin.
 - **Container:** runs as the unprivileged user `app` (uid 10001) with a read-only root file system, all capabilities dropped, `no-new-privileges`, and a pinned SHA-256 for the monolith binary. The entrypoint starts as root only to `chown` `./data` and `./webpreview` to uid 10001 on the first start after an upgrade (a one-time change of the owner of those host directories), then drops privileges. Both directories and the files in them are readable by that user only (modes 0700 / 0600, set at every start); a backup job on the host has to run as root or as uid 10001.
 - `/archive` keeps the page's own JavaScript on purpose; open archives only if you trust them as much as the page.
 
@@ -164,7 +165,7 @@ The bot fetches addresses chosen by chat members, so the fetching code is built 
 - `/source` — Show primary and backup source code links 🔌.
 - `/donate` — Support project development ❤️.
 - `/help` — Show available commands and greeting info.
-- `/initadmin` — Claim administrative ownership (private chat only).
+- `/initadmin <token>` — Claim administrative ownership (private chat only, while there is no administrator).
 - `/transports` — Show mail relays: relay used for sending, send queue, incoming status and storage (Admin only).
 - `/addtransport` — Add a backup mail relay (Admin only, private 1:1 chat only).
 - `/rmtransport <addr>` — Remove a mail relay (Admin only).

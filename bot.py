@@ -479,19 +479,63 @@ def _should_use_proxy(url: str) -> bool:
         pass
     return False
 
-def _og_exempt_host() -> str:
-    """Host from OGINSTAGRAM_HOST when the operator set it explicitly (it may be a private container)."""
+def _instance_base_url(host: str) -> str:
+    """Base URL of an Instagram embed host: http for a container name or an explicit port."""
+    if host.startswith(("http://", "https://")):
+        return host.rstrip("/")
+    if ":" in host or host.startswith("localhost") or "." not in host:
+        return f"http://{host.rstrip('/')}"
+    return f"https://{host.rstrip('/')}"
+
+
+def _url_origin(url: str) -> tuple[str, int] | None:
+    host = netsafe.url_host(url)
+    if not host:
+        return None
+    u = urllib.parse.urlsplit(url.strip())
+    return host, u.port or (443 if u.scheme.lower() == "https" else 80)
+
+
+def _og_instance_origin() -> tuple[str, int] | None:
+    """Host and port of OGINSTAGRAM_HOST when the operator set it (it may be a private container)."""
     if not _OGINSTAGRAM_HOST_EXPLICIT:
-        return ""
-    og_host = OGINSTAGRAM_HOST.lower()
-    if "://" in og_host:
-        og_host = og_host.split("://", 1)[1]
-    og_host = og_host.split("/")[0].split(":")[0]
-    # The public default (also what .env.example names) needs no exemption
-    return "" if og_host == "oginstagram.com" else og_host
+        return None
+    origin = _url_origin(_instance_base_url(OGINSTAGRAM_HOST))
+    # The public default (also what .env.example names) needs no allowance
+    return None if not origin or origin[0] == "oginstagram.com" else origin
 
 
-netsafe.EXEMPT_HOSTS.update(h for h in [_og_exempt_host()] if h)
+# Pictures the instance itself named on its own host and port: the only other URLs allowed there.
+_instance_images: collections.OrderedDict[str, None] = collections.OrderedDict()
+_instance_images_lock = threading.Lock()
+
+
+def _remember_instance_image(url: str):
+    origin = _og_instance_origin()
+    if origin and url and _url_origin(url) == origin:
+        with _instance_images_lock:
+            _instance_images[url] = None
+            while len(_instance_images) > 256:
+                _instance_images.popitem(last=False)
+
+
+def _instance_access(url: str, request: bool = False):
+    """Allow the configured instance for a request made to it (request=True) or for a picture it named."""
+    origin = _og_instance_origin()
+    if origin and url and _url_origin(url) == origin:
+        with _instance_images_lock:
+            known = url in _instance_images
+        if request or known:
+            return netsafe.private_origin(*origin)
+    return contextlib.nullcontext()
+
+
+def _resolves_privately(host: str, port: int) -> bool:
+    try:
+        netsafe.resolve_public(host, port, allow_private=False)
+    except netsafe.BlockedAddressError:
+        return True
+    return False
 
 
 def _is_internal_or_invalid_url(url: str, resolve: bool = True) -> bool:
@@ -508,11 +552,12 @@ def _is_internal_or_invalid_url(url: str, resolve: bool = True) -> bool:
         if not host:
             return True
         parsed = urllib.parse.urlparse(url)
-        if netsafe.static_host_blocked(host):
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        if netsafe.static_host_blocked(host, port=port):
             return True
         if resolve:
             try:
-                netsafe.resolve_public(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
+                netsafe.resolve_public(host, port)
             except netsafe.BlockedAddressError as e:
                 logger.debug(f"Blocked {redact_url(url)}: {e}")
                 return True
@@ -575,6 +620,11 @@ def _urlopen(req_or_url, timeout=None):
     domain = netsafe.url_host(url)
     if not domain:
         raise urllib.error.URLError(netsafe.BlockedAddressError(f"URL not accepted: {redact_url(url)}"))
+
+    # A private OGInstagram instance is reached directly: no proxy is asked for a private address
+    port = _url_origin(url)[1]
+    if netsafe.is_exempt(domain, port) and _resolves_privately(domain, port):
+        return urllib.request.urlopen(req_or_url, timeout=timeout)
 
     # Jina AI Reader requests
     if domain == "r.jina.ai":
@@ -2649,7 +2699,7 @@ def _is_valid_image_url(image_url: str | None, resolve: bool = False) -> bool:
       - Non-HTTP/HTTPS schemes (blob:, data:, javascript:, file:, about:, etc.)
       - URLs without a valid hostname
       - Localhost, loopback, private, CGNAT, reserved, or internal hosts/IPs
-        (unless matching an explicitly configured OGINSTAGRAM_HOST)
+        (except a picture the configured OGINSTAGRAM_HOST instance named on itself)
       - With resolve=True also names that resolve to such addresses or do not resolve
       - SVG vector images
     Without resolve there is no DNS lookup; the download itself is pinned to a validated address.
@@ -2668,13 +2718,15 @@ def _is_valid_image_url(image_url: str | None, resolve: bool = False) -> bool:
         if not host:
             return False
         parsed = urllib.parse.urlparse(url_clean)
-        if netsafe.static_host_blocked(host, block_example=False):
-            return False
-        if resolve:
-            try:
-                netsafe.resolve_public(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
-            except netsafe.BlockedAddressError:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        with _instance_access(url_clean):
+            if netsafe.static_host_blocked(host, block_example=False, port=port):
                 return False
+            if resolve:
+                try:
+                    netsafe.resolve_public(host, port)
+                except netsafe.BlockedAddressError:
+                    return False
 
         # Reject SVG images
         path = urllib.parse.unquote(parsed.path).lower()
@@ -2746,6 +2798,11 @@ def compress_image(image_bytes: bytes, max_width=800, quality=70) -> bytes:
 
 def _download_image_bytes(image_url: str, deadline: float | None = None) -> bytes | None:
     """Downloads image bytes (at most 10 MB, within a total deadline), trying fallback User-Agents."""
+    with _instance_access(image_url):
+        return _fetch_image_bytes(image_url, deadline)
+
+
+def _fetch_image_bytes(image_url: str, deadline: float | None) -> bytes | None:
     if not _is_valid_image_url(image_url):
         logger.debug(f"Skipping invalid or non-fetchable image URL: {image_url}")
         return None
@@ -4533,12 +4590,7 @@ def _fetch_instagram_og_data(url: str) -> tuple[str | None, str | None, str | No
                 hosts_to_try.append(fallback_host)
 
         for host in hosts_to_try:
-            if host.startswith(("http://", "https://")):
-                base_url = host.rstrip("/")
-            elif ":" in host or host.startswith("localhost") or "." not in host:
-                base_url = f"http://{host.rstrip('/')}"
-            else:
-                base_url = f"https://{host.rstrip('/')}"
+            base_url = _instance_base_url(host)
 
             target_url = f"{base_url}{path}"
             if parsed.query:
@@ -4551,13 +4603,14 @@ def _fetch_instagram_og_data(url: str) -> tuple[str | None, str | None, str | No
                     target_url,
                     headers={"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"}
                 )
-                with _urlopen(req, timeout=8) as response:
+                with _instance_access(target_url, request=True), _urlopen(req, timeout=8) as response:
                     content_type = response.headers.get("Content-Type", "").lower()
 
                     # Direct image returned by proxy
                     if "image/" in content_type:
                         logger.info(f"Direct image returned by Instagram proxy {host} for {url}")
                         image_url = target_url
+                        _remember_instance_image(image_url)
                         clean_path = path.strip("/")
                         parts = clean_path.split("/")
                         if len(parts) >= 2 and parts[1] in ("p", "reel", "reels"):
@@ -4627,6 +4680,8 @@ def _fetch_instagram_og_data(url: str) -> tuple[str | None, str | None, str | No
                     image_url = f"https://d.{host}{path}"
                 if parsed.query:
                     image_url += f"?{parsed.query}"
+
+            _remember_instance_image(image_url)
 
             # 5. Build formatted title / excerpt
             content_text = description or alt_text or ""
@@ -5116,6 +5171,11 @@ def _check_url_headers(url: str) -> tuple[str | None, int | str | None, str | No
         return "HTTP_ERROR", -1, str(e)
 
 def _download_cached_image(image_url: str, urlhash: str) -> str | None:
+    with _instance_access(image_url):
+        return _fetch_and_cache_image(image_url, urlhash)
+
+
+def _fetch_and_cache_image(image_url: str, urlhash: str) -> str | None:
     """
     Downloads an image URL and saves it in the persistent cache directory.
     Returns absolute path of the cached file, or None if failed.

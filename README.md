@@ -71,7 +71,7 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `DISPLAY_NAME` | Custom display name for the Delta Chat bot profile. | `WebPreview Bot` |
 | `STATUS_TEXT` | Custom bio/status description for the Delta Chat bot profile. | `I generate single-file HTML web previews in chats and groups...` |
 | `ALLOWED_BOT_EMAILS` | Comma-separated list of allowed bot emails. | *(Empty)* |
-| `OGINSTAGRAM_HOST` | Hostname of the [OGInstagram](https://github.com/seirenkr/OGInstagram) proxy instance for Instagram post/reel/profile embeds. | `oginstagram.com` |
+| `OGINSTAGRAM_HOST` | Hostname of the [OGInstagram](https://github.com/seirenkr/OGInstagram) proxy instance for Instagram post/reel/profile embeds. It may be on a private address (a container next to the bot): then the bot's Instagram lookups and the pictures the instance names reach that host and port, directly; links sent by users to it are refused like any private address. | `oginstagram.com` |
 | `JINA_API_KEY` | Optional API Key for Jina Reader (`r.jina.ai`) to raise rate limits (from 20 req/min to 500+). | *(Empty)* |
 | `JINA_PROXY_URL` | Optional dedicated proxy server URL for routing Jina Reader requests (if unset, Jina queries run directly). | *(Empty)* |
 | `GEMINI_API_KEY` | Optional Google Gemini API Key for enabling article TL;DR summarization (`/tldr`), AI question answering (`/ai`), and automatic short summaries in previews. | *(Empty)* |

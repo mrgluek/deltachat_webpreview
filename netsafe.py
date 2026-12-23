@@ -17,6 +17,7 @@ Everything that fetches an address chosen by a chat user goes through here:
   same rules; used for the monolith subprocess, which fetches page assets by itself.
 """
 import base64
+import contextlib
 import http.client
 import ipaddress
 import logging
@@ -82,14 +83,26 @@ def ip_is_blocked(ip) -> bool:
     return any(ip in net for net in _BLOCKED_NETS if net.version == ip.version)
 
 
-# Hosts (and their subdomains) that may resolve to private addresses on purpose, e.g. an
-# OGInstagram instance run as a container next to the bot. Set from the environment by bot.py.
-EXEMPT_HOSTS: set[str] = set()
+# One host and port that may be on a private address on purpose, e.g. an OGInstagram instance run
+# as a container next to the bot. Allowed per thread and only for the duration of a block, so that
+# only the requests made for that service can use it.
+_allowed = threading.local()
 
 
-def is_exempt(host: str) -> bool:
-    host = (host or "").lower().rstrip(".")
-    return any(host == h or host.endswith("." + h) for h in EXEMPT_HOSTS)
+@contextlib.contextmanager
+def private_origin(host: str, port: int):
+    """with netsafe.private_origin(host, port): direct connections of this thread may reach it."""
+    old = getattr(_allowed, "origin", None)
+    _allowed.origin = (host.lower().rstrip("."), port)
+    try:
+        yield
+    finally:
+        _allowed.origin = old
+
+
+def is_exempt(host: str, port: int | None = None) -> bool:
+    origin = getattr(_allowed, "origin", None)
+    return origin is not None and origin == ((host or "").lower().rstrip("."), port)
 
 
 _STATIC_BAD_HOSTS = ("localhost", "example", "example.com", "example.org", "example.net", "example.edu")
@@ -97,12 +110,12 @@ _LOCAL_SUFFIXES = (".local", ".lan", ".home", ".internal", ".onion", ".test", ".
                    ".localdomain", ".corp", ".intranet", ".private", ".home.arpa")
 
 
-def static_host_blocked(host: str | None, block_example: bool = True) -> bool:
+def static_host_blocked(host: str | None, block_example: bool = True, port: int | None = None) -> bool:
     """Checks that need no DNS: literal IPs, local-looking names, single-label names."""
     if not host:
         return True
     host = host.lower().rstrip(".")
-    if is_exempt(host):
+    if is_exempt(host, port):
         return False
     if (block_example and host in _STATIC_BAD_HOSTS) or host in ("localhost",) or host.endswith(_LOCAL_SUFFIXES):
         return True
@@ -180,15 +193,16 @@ def _lookup_with_timeout(host, port, timeout):
     return box["r"]
 
 
-def resolve_public(host: str, port: int, timeout: float = DNS_TIMEOUT) -> list[tuple]:
+def resolve_public(host: str, port: int, timeout: float = DNS_TIMEOUT, allow_private: bool = True) -> list[tuple]:
     """Resolve host once and return [(family, ip_str)] with every address validated.
 
     Raises BlockedAddressError if the name is blocked, does not resolve, resolves to nothing
     allowed, or resolves to even one blocked address (a mixed answer is a rebinding signal).
+    allow_private=False ignores private_origin().
     """
     global dns_lookups
     host = host.strip("[]").rstrip(".")
-    exempt = is_exempt(host)
+    exempt = allow_private and is_exempt(host, port)
     try:
         literal = ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
@@ -197,7 +211,7 @@ def resolve_public(host: str, port: int, timeout: float = DNS_TIMEOUT) -> list[t
         if not exempt and ip_is_blocked(literal):
             raise BlockedAddressError(f"blocked address {literal}")
         return [(socket.AF_INET6 if literal.version == 6 else socket.AF_INET, str(literal))]
-    if static_host_blocked(host, block_example=False):  # example.* is only a heuristic of the early URL check
+    if not exempt and static_host_blocked(host, block_example=False):  # example.* is only a heuristic of the early URL check
         raise BlockedAddressError(f"blocked host {host}")
     try:
         ascii_host = host.encode("idna").decode("ascii")
@@ -228,10 +242,11 @@ def resolve_public(host: str, port: int, timeout: float = DNS_TIMEOUT) -> list[t
         out.append((family, sockaddr[0]))
     if not out:
         raise BlockedAddressError(f"no address for {ascii_host}")
-    with _dns_cache_lock:
-        if len(_dns_cache) > 512:
-            _dns_cache.clear()
-        _dns_cache[key] = (now, out)
+    if not exempt:  # the cache serves every caller: only validated addresses go in
+        with _dns_cache_lock:
+            if len(_dns_cache) > 512:
+                _dns_cache.clear()
+            _dns_cache[key] = (now, out)
     return list(out)
 
 
@@ -263,8 +278,9 @@ def connect_validated(host: str, port: int, timeout=None, source_address=None) -
 
 
 def checked_address(host: str, port: int) -> str:
-    """One validated address of host, IPv4 first (a proxy may have no IPv6 route)."""
-    addrs = resolve_public(host, port)
+    """One validated address of host, IPv4 first (a proxy may have no IPv6 route). A proxy is never
+    asked for a private address, private_origin() or not."""
+    addrs = resolve_public(host, port, allow_private=False)
     return next((ip for family, ip in addrs if family == socket.AF_INET), addrs[0][1])
 
 

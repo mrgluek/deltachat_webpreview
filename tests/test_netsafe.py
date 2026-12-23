@@ -85,9 +85,9 @@ class Resolve(unittest.TestCase):
                 netsafe.resolve_public("ts.example.org", 80)
 
     def test_exempt_host_may_be_private(self):
-        with patch.object(netsafe, "EXEMPT_HOSTS", {"oginstagram.internal"}), \
+        with netsafe.private_origin("oginstagram.internal", 80), \
                 patch("socket.getaddrinfo", return_value=_info("172.21.0.9")):
-            self.assertEqual(netsafe.resolve_public("og.oginstagram.internal", 80)[0][1], "172.21.0.9")
+            self.assertEqual(netsafe.resolve_public("oginstagram.internal", 80)[0][1], "172.21.0.9")
 
 
 class Pinning(unittest.TestCase):
@@ -143,7 +143,7 @@ class Pinning(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.shutdown)
         opener = urllib.request.build_opener(netsafe.SafeHTTPHandler)
-        with patch.object(netsafe, "EXEMPT_HOSTS", {"localhost"}), patch("socket.getaddrinfo", return_value=_info("127.0.0.1")):
+        with netsafe.private_origin("localhost", srv.server_port), patch("socket.getaddrinfo", return_value=_info("127.0.0.1")):
             self.assertEqual(opener.open(f"http://localhost:{srv.server_port}/", timeout=3).read(), b"ok")
 
 
@@ -330,7 +330,8 @@ class Proxy(unittest.TestCase):
             def log_message(self, *a): pass
         s = _Server(Page); self.addCleanup(s.close)
         port = s.srv.server_port
-        with patch.object(netsafe, "EXEMPT_HOSTS", {"page.example.org"}), \
+        # the proxy answers on its own threads, which private_origin() does not reach
+        with patch.object(netsafe, "is_exempt", lambda host, port=None: host == "page.example.org"), \
                 patch("socket.getaddrinfo", return_value=_info("127.0.0.1")), netsafe.SafeProxy() as p:
             ok = self._raw(p, f"GET http://page.example.org:{port}/ HTTP/1.1\r\nHost: page.example.org\r\n\r\n".encode())
             blocked = self._raw(p, f"GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: x\r\n\r\n".encode())
@@ -372,7 +373,8 @@ class Proxy(unittest.TestCase):
             def log_message(self, *a): pass
         s = _Server(Big); self.addCleanup(s.close)
         port = s.srv.server_port
-        with patch.object(netsafe, "EXEMPT_HOSTS", {"big.example.org"}), \
+        # the proxy answers on its own threads, which private_origin() does not reach
+        with patch.object(netsafe, "is_exempt", lambda host, port=None: host == "big.example.org"), \
                 patch("socket.getaddrinfo", return_value=_info("127.0.0.1")), netsafe.SafeProxy(max_bytes=1_000_000) as p:
             data = self._raw(p, f"GET http://big.example.org:{port}/ HTTP/1.1\r\nHost: big.example.org\r\n\r\n".encode())
         self.assertLess(len(data), 2_000_000)

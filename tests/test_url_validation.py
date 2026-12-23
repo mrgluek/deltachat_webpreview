@@ -155,6 +155,20 @@ class TestUrlValidation(unittest.TestCase):
         self.assertIn("Local, internal, or invalid", sent_text)
 
 
+class BackslashPlacement(unittest.TestCase):
+    def test_only_the_host_part_is_restricted(self):
+        for url, host in (("https://site-name.ru/images\\a.jpg", "site-name.ru"),
+                          ("https://site-name.ru/?q=x\\y", "site-name.ru"),
+                          ("https://site-name.ru#a\\b", "site-name.ru"),
+                          ("http://site-name.ru\\x", None),
+                          ("http://site-name.ru\\.other.ru/x", None),
+                          ("http:\\\\site-name.ru/x", None),
+                          ("http:/\\site-name.ru/x", None),
+                          ("http://site-name.ru\\@other.ru/x", None)):
+            with self.subTest(url):
+                self.assertEqual(netsafe.url_host(url), host)
+
+
 if __name__ == "__main__":
     unittest.main()
 

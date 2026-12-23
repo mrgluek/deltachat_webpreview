@@ -164,7 +164,7 @@ class RefusedUrls(Base):
     def test_early_url_check(self):
         self.dns["other.site-name.net"] = [ADDR]
         for url in ("http://x.ru:80@other.site-name.net/", "http://user@other.site-name.net/",
-                    "http://other.site-name.net\\@x.ru/", "http://other.site-name.net/a\\b",
+                    "http://other.site-name.net\\@x.ru/", "http://other.site-name.net\\a",
                     "http://x.ru%40other.site-name.net/"):
             self.assertTrue(bot._is_internal_or_invalid_url(url, resolve=False), url)
             self.assertFalse(bot._is_valid_image_url(url, resolve=False), url)

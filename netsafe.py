@@ -138,12 +138,12 @@ def url_host(url: str) -> str | None:
     """Host of an http(s) URL (lowercase, no port, brackets or trailing dot), or None for a URL
     the bot does not accept: another scheme, user:password@, a backslash, an encoded or control
     character in the host part, a bad port."""
-    if "\\" in url or any(c in url for c in "\t\r\n"):
+    if any(c in url for c in "\t\r\n"):
         return None
     try:
         u = urllib.parse.urlsplit(url.strip())
         netloc = u.netloc
-        if u.scheme not in ("http", "https") or "@" in netloc or "%" in netloc:
+        if u.scheme not in ("http", "https") or "@" in netloc or "%" in netloc or "\\" in netloc:
             return None
         if any(c.isspace() or c < " " or c == "\x7f" for c in netloc):
             return None

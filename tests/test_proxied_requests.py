@@ -332,5 +332,32 @@ class ProxyGetsTheCheckedAddress(Base):
             self.assertIn("user-agent", names, url)
 
 
+class Redirects(Base):
+    def test_proxy_settings_stay_with_the_proxy(self):
+        seen = []
+
+        class Origin(socketserver.BaseRequestHandler):
+            def handle(self):
+                seen.append(FakeProxy._read_head(self.request).decode("latin-1"))
+                self.request.sendall(OK)
+
+        origin = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Origin)
+        threading.Thread(target=origin.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(origin.server_close)
+        self.addCleanup(origin.shutdown)
+        port = origin.server_address[1]
+        target = f"http://direct.site-name.ru:{port}/page"
+        fake = self.proxy(auth="user:pa55", reply=lambda request: (
+            f"HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()))
+        self.dns["site-name.ru"] = [ADDR]
+        self.dns["direct.site-name.ru"] = ["127.0.0.1"]
+        with patch.dict(os.environ, {"no_proxy": "direct.site-name.ru"}), \
+                netsafe.private_origin("direct.site-name.ru", port):
+            self.assertEqual(self.fetch("http://site-name.ru/"), b"ok")
+        self.assertIn("proxy-authorization", fake.heads[0].lower())
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("proxy-authorization", seen[0].lower())
+
+
 if __name__ == "__main__":
     unittest.main()

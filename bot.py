@@ -599,7 +599,14 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if _is_internal_or_invalid_url(target_url):
             logger.warning(f"Blocked redirect to internal/invalid URL: {target_url}")
             raise urllib.error.HTTPError(target_url, 403, "Redirect to internal/invalid URL forbidden", headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            # urllib copies every header of the old request; what a proxy opener added stays behind
+            # (it is added again if the new request goes through a proxy)
+            for name, _ in new.header_items():
+                if name.lower().startswith("proxy-"):
+                    new.remove_header(name)
+        return new
 
 # Install SafeRedirectHandler as default global opener for urllib.request.urlopen
 urllib.request.install_opener(urllib.request.build_opener(

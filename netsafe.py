@@ -582,6 +582,24 @@ def _split_hostport(target: str, default_port: int):
     return target, default_port
 
 
+def _closing_head(buf: bytes) -> tuple[bytes, bytes | None]:
+    """Mark the response head in buf "Connection: close", so the client opens a new connection for its
+    next request. Returns (bytes to send now, bytes of an unfinished head or None once it is done)."""
+    out = b""
+    while True:
+        block, sep, rest = buf.partition(b"\r\n\r\n")
+        if not sep:
+            return (out + buf, None) if len(buf) > 65536 else (out, buf)
+        lines = block.split(b"\r\n")
+        status = lines[0].split(b" ")
+        if len(status) > 1 and status[1].startswith(b"1") and status[1] != b"101":  # interim, e.g. 103
+            out, buf = out + block + sep, rest
+            continue
+        kept = [ln for ln in lines[1:]
+                if ln.split(b":", 1)[0].strip().lower() not in (b"connection", b"keep-alive", b"proxy-connection")]
+        return out + b"\r\n".join([lines[0], *kept, b"Connection: close"]) + sep + rest, None
+
+
 class _ProxyHandler(socketserver.BaseRequestHandler):
     def handle(self):
         srv = self.server
@@ -648,7 +666,9 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                 except (OSError, ValueError) as e:
                     client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                     return
-                self._relay(client, remote)
+                # A tunnel goes to one checked address. A plain request is forwarded alone: a further one on
+                # this connection would be read by the other side without any check.
+                self._relay(client, remote, one_response=method != "CONNECT")
             finally:
                 srv.slots.release()
         except OSError:
@@ -698,12 +718,15 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
         if len(status) < 2 or status[1] != b"200":
             raise OSError("upstream refused CONNECT")
 
-    def _relay(self, a, b):
+    def _relay(self, a, b, one_response: bool = False):
+        """Relay between the client a and the other side b. With one_response only b is relayed, and
+        anything more from the client ends the connection."""
         srv = self.server
         a.settimeout(None)
         b.settimeout(None)
         socks = [a, b]
         idle = 30
+        head = b"" if one_response else None  # the response head while it is incomplete
         while True:
             left = srv.deadline - time.monotonic()
             if left <= 0:
@@ -716,13 +739,20 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                     data = s.recv(65536)
                 except OSError:
                     return
+                if one_response and s is a:
+                    return
                 if not data:
+                    if head:
+                        with contextlib.suppress(OSError):
+                            a.sendall(head)
                     return
                 with srv.lock:
                     srv.relayed += len(data)
                     over = srv.relayed > srv.max_bytes
                 if over:
                     return
+                if head is not None:
+                    data, head = _closing_head(head + data)
                 try:
                     (b if s is a else a).sendall(data)
                 except OSError:

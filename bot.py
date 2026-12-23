@@ -3112,52 +3112,68 @@ def _generate_readability_preview(url: str, output_path: str) -> tuple[bool, str
         logger.error(f"Error in _generate_readability_preview: {e}")
         return False, str(e)
 
+# A base64 image in a src attribute, as monolith writes it. Searched for in the raw bytes: the page
+# is not parsed into a tree, which costs many times its size in memory.
+_INLINE_IMAGE_SRC = re.compile(
+    rb"""(?<![\w-])src\s*=\s*(["'])(data:image/[\w.+-]+(?:;[\w.+=-]+){0,3};base64,)([A-Za-z0-9+/=\s]+)\1""",
+    re.IGNORECASE)
+
+
 def compress_monolith_html(filepath: str):
     """
     Reads monolith HTML, finds all base64-encoded img tags,
-    compresses the images, and writes them back.
+    compresses the images, and writes them back. Everything else is copied byte for byte.
     """
+    tmp_path = filepath + ".tmp"
     try:
-        from bs4 import BeautifulSoup
-        import base64
-        
         if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
             return
-            
-        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+
+        with open(filepath, "rb") as f:
             content = f.read()
-            
-        soup = BeautifulSoup(content, BS_PARSER)
-        modified = False
-        
-        for img in soup.find_all('img'):
-            img_src = img.get('src', '')
-            if img_src and isinstance(img_src, str) and img_src.startswith('data:image/'):
+
+        view = memoryview(content)
+        done = 0        # bytes of content already written out
+        tag_start = -1  # the last "<" before the current match
+        searched = 0
+        changed = False
+        with open(tmp_path, "wb") as out:
+            for match in _INLINE_IMAGE_SRC.finditer(content):
+                lt = content.rfind(b"<", searched, match.start())
+                if lt >= 0:
+                    tag_start = lt
+                searched = match.start()
+                if tag_start < 0 or content[tag_start:tag_start + 4].lower() != b"<img":
+                    continue
                 try:
-                    # Extract mime type and base64 string
-                    if ',' in img_src:
-                        header, base64_data = img_src.split(',', 1)
-                        img_bytes = base64.b64decode(base64_data)
-                        
-                        # Only compress if it is reasonably large, e.g. > 10KB
-                        if len(img_bytes) > 10 * 1024:
-                            compressed = compress_image(img_bytes, max_width=800, quality=70)
-                            if len(compressed) < len(img_bytes):
-                                mime_type = "image/webp" if compressed.startswith(b"RIFF") else "image/jpeg"
-                                b64_str = base64.b64encode(compressed).decode('utf-8')
-                                img['src'] = f"data:{mime_type};base64,{b64_str}"
-                                modified = True
+                    img_bytes = base64.b64decode(match.group(3))
+                    # Only compress if it is reasonably large, e.g. > 10KB
+                    if len(img_bytes) <= 10 * 1024:
+                        continue
+                    compressed = compress_image(img_bytes, max_width=800, quality=70)
+                    if len(compressed) >= len(img_bytes):
+                        continue
+                    mime_type = b"image/webp" if compressed.startswith(b"RIFF") else b"image/jpeg"
+                    out.write(view[done:match.start(2)])
+                    out.write(b"data:" + mime_type + b";base64,")
+                    out.write(base64.b64encode(compressed))
+                    done = match.end(3)
+                    changed = True
                 except Exception as e:
                     logger.warning(f"Error compressing monolith base64 image: {e}")
-                    
-        if modified:
-            orig_size = os.path.getsize(filepath)
-            with open(filepath, 'w', encoding='utf-8') as f:
-                f.write(str(soup))
+            if changed:
+                out.write(view[done:])
+
+        if changed:
+            orig_size = len(content)
+            os.replace(tmp_path, filepath)
             comp_size = os.path.getsize(filepath)
             logger.info(f"Successfully compressed images in monolith HTML file {filepath} ({_format_size(orig_size)} -> {_format_size(comp_size)})")
     except Exception as e:
         logger.error(f"Error post-processing monolith file {filepath}: {e}")
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
 
 def _is_anubis_blocked(filepath: str) -> bool:
 
@@ -5398,12 +5414,22 @@ def _get_og_image_filepath(urlhash: str, cached_og: dict | None) -> str | None:
     return None
 
 MAX_MONOLITH_OUTPUT_BYTES = 50 * 1024 * 1024
+# Memory monolith may allocate, so that one very large page cannot take the whole container (0 = no limit)
+MONOLITH_MEMORY_MB = _env_int("MONOLITH_MEMORY_MB", 1024, 0, 16384)
+
+
+def _monolith_command(args: list) -> list:
+    """The monolith command line, under `prlimit` where the system has it (Linux)."""
+    prlimit = shutil.which("prlimit")
+    if not MONOLITH_MEMORY_MB or not prlimit:
+        return ["monolith", *args]
+    return [prlimit, f"--data={MONOLITH_MEMORY_MB * 1024 * 1024}", "--", "monolith", *args]
 
 
 def _run_monolith_job(url: str, output_path: str) -> tuple[int | None, str]:
     """Run monolith for /archive (with one retry for Anubis pages) from a worker thread."""
     def run(user_agent):
-        cmd = ["monolith", "-e", "-t", "60", "-u", user_agent, url, "-o", output_path]
+        cmd = _monolith_command(["-e", "-t", "60", "-u", user_agent, url, "-o", output_path])
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:

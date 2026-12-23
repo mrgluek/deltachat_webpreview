@@ -117,6 +117,7 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `WEB_JOB_SLOTS` | Automatic link previews and direct image links that run at the same time. | `4` |
 | `MAX_IMAGE_PIXELS` | Largest image the bot decodes (width x height), against decompression bombs and for peak memory: one job needs about 4 bytes per pixel, twice at the resize step. Larger images get no preview, except JPEGs (camera photos), which are decoded at 1/2, 1/4 or 1/8 size when that fits. Invalid: default; out of range: clamped to `4000000`-`100000000`. | `20000000` |
 | `MONOLITH_SLOTS` | `/archive` and `/previewjs` runs (monolith processes) at the same time. | `1` |
+| `MONOLITH_MEMORY_MB` | Memory one monolith run may allocate; a page that needs more fails with an error instead of taking the container down. `0` = no limit. | `1024` |
 | `JOB_QUEUE_LIMIT` | Running plus waiting jobs per pool (auto, heavy, archive); further requests get a ⏱ reaction instead of piling up. | `24` |
 | `HEAVY_HOURLY_GLOBAL` | `/preview`, `/archive`, `/webxdc`, `/download` and `/keep` jobs per hour, all chats together. | `200` |
 | `HEAVY_HOURLY_CHAT` | The same, per chat. | `40` |

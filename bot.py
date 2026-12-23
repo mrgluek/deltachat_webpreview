@@ -222,6 +222,10 @@ GEMINI_SEARCH_MODELS = [m.strip().strip("'\"").removeprefix("models/").strip("/"
 GOOGLE_CACHE_MINUTES = _env_int("GOOGLE_CACHE_MINUTES", 60, 0, 1440)
 GOOGLE_DAILY_LIMIT = _env_int("GOOGLE_DAILY_LIMIT", 100, 0, 100000)        # all users together, 0 = no limit
 GOOGLE_USER_DAILY_LIMIT = _env_int("GOOGLE_USER_DAILY_LIMIT", 10, 0, 10000)  # per user (the admin is exempt), 0 = no limit
+# AI requests that reach a provider (/ai, /tldr, preview summaries; cached answers are free) per 24 hours.
+# The admin is exempt from both, 0 = no limit.
+AI_DAILY_LIMIT = _env_int("AI_DAILY_LIMIT", 300, 0, 100000)            # all users together
+AI_USER_DAILY_LIMIT = _env_int("AI_USER_DAILY_LIMIT", 50, 0, 10000)    # per user
 _google_cache: dict[str, tuple[float, "AIText"]] = {}
 _google_user_calls: dict[int, list[float]] = {}
 _google_lock = threading.Lock()
@@ -1168,6 +1172,11 @@ class AIText(str):
         obj.model = model
         return obj
 
+def _refuse_ai(bot, accid, chat_id, req_msg_id, reason: Exception):
+    _react(bot, accid, req_msg_id, "⏱")
+    _send(bot, accid, chat_id, str(reason))
+
+
 def _ai_model_tag(text) -> str:
     """Markdown suffix naming the model that produced an AI answer, e.g. ' *(gemini-3.8-flash)*'."""
     model = getattr(text, "model", None)
@@ -1179,6 +1188,24 @@ def _get_cached_ai(cache_key: str) -> "AIText | None":
 
 def _cache_ai(cache_key: str, text: str):
     database.add_cached_tldr(cache_key, text, getattr(text, "model", None))
+
+class AIBudgetExceeded(Exception):
+    """A daily AI limit is reached; the text is for the user."""
+
+
+def _reserve_ai_request():
+    """Count one AI request for the current job's user, or raise AIBudgetExceeded."""
+    user = _current_user_id()
+    if not AI_DAILY_LIMIT and not AI_USER_DAILY_LIMIT:
+        return
+    if user is not None and dc_bot_instance is not None and _is_dc_admin(dc_bot_instance, dc_accid, user):
+        return
+    reached = database.reserve_ai_request(user, AI_DAILY_LIMIT, AI_USER_DAILY_LIMIT)
+    if reached == "user":
+        raise AIBudgetExceeded(f"❌ You have used your {AI_USER_DAILY_LIMIT} AI requests (/ai, /tldr, preview summaries) for the last 24 hours. Please try again later.")
+    if reached == "global":
+        raise AIBudgetExceeded("❌ The bot has reached its daily limit of AI requests. Please try again later.")
+
 
 def _call_gemini_api(
     prompt: str,
@@ -1206,6 +1233,7 @@ def _call_gemini_api(
 
     if not _ai_available() or (not prompt and not target_media_bytes):
         return None
+    _reserve_ai_request()
 
     trace: list[tuple[str, str, str]] = []
     state = _new_ai_state()
@@ -2082,7 +2110,10 @@ def _format_preview_caption(title: str, url: str, mode: str, chat_id: int, jina_
         if article_text and article_text.strip():
             lang = database.get_chat_lang(chat_id)
             url_key = database.get_or_create_url_hash(url)
-            tldr = _summarize_text_with_gemini(article_text, title=clean_title, target_lang=lang, short_paragraph=True, url_key=url_key)
+            try:
+                tldr = _summarize_text_with_gemini(article_text, title=clean_title, target_lang=lang, short_paragraph=True, url_key=url_key)
+            except AIBudgetExceeded:
+                logger.info("Preview sent without a summary: daily AI limit reached")
         
     if tldr:
         return f"⚡ TL;DR{_ai_model_tag(tldr)}: {tldr}\n\n🔗 [{clean_title}]({url})"
@@ -6612,6 +6643,8 @@ def _do_tldr(bot, accid, chat_id, req_msg_id, from_id, url: str):
         _send(bot, accid, chat_id, reply, requester=from_id, url=url, req_msg_id=req_msg_id)
         _react(bot, accid, req_msg_id, "☑️")
         database.add_preview_log(chat_id, from_id, url, title or "TL;DR", len(summary), 0)
+    except AIBudgetExceeded as e:
+        _refuse_ai(bot, accid, chat_id, req_msg_id, e)
     except Exception as e:
         logger.error(f"Error in /tldr command for {url}: {e}")
         _react(bot, accid, req_msg_id, "❌")
@@ -6645,6 +6678,8 @@ def _do_tldr_text(bot, accid, chat_id, req_msg_id, from_id, text: str):
         _send(bot, accid, chat_id, reply, requester=from_id, req_msg_id=req_msg_id)
         _react(bot, accid, req_msg_id, "☑️")
         database.add_preview_log(chat_id, from_id, "text_message", "Quoted Message", len(summary), 0)
+    except AIBudgetExceeded as e:
+        _refuse_ai(bot, accid, chat_id, req_msg_id, e)
     except Exception as e:
         logger.error(f"Error in text /tldr summarization: {e}")
         _react(bot, accid, req_msg_id, "❌")
@@ -6701,6 +6736,8 @@ def _do_tldr_audio(
         _send(bot, accid, chat_id, reply, requester=from_id, req_msg_id=req_msg_id)
         _react(bot, accid, req_msg_id, "☑️")
         database.add_preview_log(chat_id, from_id, "voice_message", "Voice/Audio Summary", len(summary), 0)
+    except AIBudgetExceeded as e:
+        _refuse_ai(bot, accid, chat_id, req_msg_id, e)
     except Exception as e:
         logger.error(f"Error in audio /tldr summarization: {e}")
         _react(bot, accid, req_msg_id, "❌")
@@ -6871,6 +6908,8 @@ def _do_ai_query(
             len(answer),
             len(target_media_bytes) if target_media_bytes else 0
         )
+    except AIBudgetExceeded as e:
+        _refuse_ai(bot, accid, chat_id, req_msg_id, e)
     except Exception as e:
         logger.error(f"Error in /ai query: {e}")
         _react(bot, accid, req_msg_id, "❌")

@@ -521,6 +521,28 @@ def count_api_calls_since(service: str, seconds: int) -> int:
         finally:
             conn.close()
 
+def reserve_ai_request(user_id, global_limit: int, user_limit: int) -> str | None:
+    """Count one AI request against the rolling 24 hours. Returns "user" or "global" when that limit
+    (0 = none) is already reached, and then records nothing; otherwise None. One connection."""
+    with _lock:
+        conn = _connect()
+        try:
+            def used(service):
+                return conn.execute(
+                    "SELECT COUNT(*) FROM api_log WHERE service = ? AND created_at >= CAST(strftime('%s','now') AS INTEGER) - 86400",
+                    (service,)).fetchone()[0]
+            if user_limit and user_id is not None and used(f"ai_request:{user_id}") >= user_limit:
+                return "user"
+            if global_limit and used("ai_request") >= global_limit:
+                return "global"
+            services = ["ai_request"] + ([f"ai_request:{user_id}"] if user_id is not None else [])
+            conn.executemany("INSERT INTO api_log (service, created_at) VALUES (?, CAST(strftime('%s','now') AS INTEGER))",
+                             [(service,) for service in services])
+            conn.commit()
+            return None
+        finally:
+            conn.close()
+
 def log_google_usage(model: str, prompt_tokens: int, output_tokens: int, thought_tokens: int, search_queries: int):
     with _lock:
         conn = _connect()

@@ -40,7 +40,8 @@ def main():
     print("\n✅ Admin configuration updated.")
     if not database.get_admin_fingerprint():
         print("No admin fingerprint is stored. To claim the bot, send it this in a private chat:")
-        print(f"/initadmin {os.environ.get('ADMIN_INIT_TOKEN', '').strip() or database.get_or_create_admin_token()}")
+        chosen = len(os.environ.get('ADMIN_INIT_TOKEN', '').strip()) >= 8  # as in bot.py
+        print(f"/initadmin {'<the value of ADMIN_INIT_TOKEN>' if chosen else database.get_or_create_admin_token()}")
     
 if __name__ == "__main__":
     main()

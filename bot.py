@@ -194,8 +194,6 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
     except ValueError:
         return default
 
-# /ai limits: characters of article/quoted text sent as context, and the Gemini output cap
-# (thinking models spend part of it on reasoning, so very low values give empty answers)
 def _env_bool(name: str, default: bool) -> bool:
     """A yes/no setting; anything that is neither keeps the default."""
     raw = os.environ.get(name, "").strip().lower()
@@ -211,6 +209,8 @@ def _env_bool(name: str, default: bool) -> bool:
 ARCHIVE_ISOLATE = _env_bool("ARCHIVE_ISOLATE", True)
 ARCHIVE_JAVASCRIPT = _env_bool("ARCHIVE_JAVASCRIPT", True)
 
+# /ai limits: characters of article/quoted text sent as context, and the Gemini output cap
+# (thinking models spend part of it on reasoning, so very low values give empty answers)
 AI_CONTEXT_CHARS = _env_int("AI_CONTEXT_CHARS", 16000, 1000, 200000)
 AI_MAX_OUTPUT_TOKENS = _env_int("AI_MAX_OUTPUT_TOKENS", 4096, 512, 16384)
 # Output limits of the other requests (thinking models spend part of the limit on reasoning, so keep headroom: Gemini 4 Hydrogen
@@ -7837,7 +7837,10 @@ def _announce_admin_claim():
     address = database.get_config("admin_dc_email")
     if address:
         logger.warning(f"An admin address ({address}) is stored without a key fingerprint: the address alone gives no admin rights")
-    logger.warning(f"No administrator. To claim the bot, send it this in a private chat: /initadmin {_admin_claim_token()}")
+    token = _admin_claim_token()
+    if token == ADMIN_INIT_TOKEN:
+        token = "<the value of ADMIN_INIT_TOKEN>"  # chosen by the operator: not repeated in the log
+    logger.warning(f"No administrator. To claim the bot, send it this in a private chat: /initadmin {token}")
 
 
 @dc_cli.on(events.NewMessage(command="/initadmin"))
@@ -7952,7 +7955,7 @@ def _note_invidious_domain(domain: str):
         if not database.add_invidious_domain(domain):
             logger.warning(f"Not saving Invidious domain {domain}: too many already registered")
         return
-    if not re.fullmatch(r"[a-z0-9.-]{1,253}(:\d{1,5})?", domain):
+    if not re.fullmatch(r"[\w.-]{1,253}(:\d{1,5})?", domain):
         return
     with _invidious_seen_lock:
         _invidious_seen.pop(domain, None)

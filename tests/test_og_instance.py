@@ -4,7 +4,7 @@ import http.server
 import socket
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import netsafe
 from tests.test_audit_fixes import Setup
@@ -45,6 +45,7 @@ class Instance(Setup):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.port = server.server_port
+        bot._instance_images.clear()
         self.base = f"http://ig.internal:{self.port}"
         for p in (patch.object(bot, "OGINSTAGRAM_HOST", self.base),
                   patch.object(bot, "_OGINSTAGRAM_HOST_EXPLICIT", True),
@@ -59,6 +60,28 @@ class Instance(Setup):
         self.assertTrue(bot._is_valid_image_url(image))
         self.assertEqual(bot._download_image_bytes(image), b"\x89PNG picture")
         self.assertEqual(self.requested, ["/p/abc/", "/media/1.jpg"])
+
+    def test_only_the_instance_names_pictures_on_itself(self):
+        """A fallback host that names a picture on the instance's address does not get it fetched."""
+        named = f"{self.base}/media/2.jpg"
+        page = f'<meta property="og:title" content="X"><meta property="og:image" content="{named}">'.encode()
+        real = bot._urlopen
+
+        def answer(req, timeout=None):
+            if req.full_url.startswith(self.base):
+                raise OSError("instance down")
+            response = MagicMock()
+            response.headers = {"Content-Type": "text/html"}
+            cm = MagicMock()
+            cm.__enter__.return_value = response
+            return cm
+
+        with patch.object(bot, "_urlopen", side_effect=answer), patch.object(bot, "_read_body", return_value=page):
+            self.assertEqual(bot._fetch_instagram_og_data("https://instagram.com/p/abc/")[1], named)
+        self.assertIs(bot._urlopen, real)
+        self.assertFalse(bot._is_valid_image_url(named))
+        self.assertIsNone(bot._download_image_bytes(named))
+        self.assertEqual(self.requested, [])
 
     def test_other_links_to_the_host_are_ordinary_private_links(self):
         for url in (f"{self.base}/admin", f"{self.base}/x.jpg", "http://ig.internal:1/",

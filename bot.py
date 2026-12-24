@@ -530,9 +530,10 @@ _instance_images: collections.OrderedDict[str, None] = collections.OrderedDict()
 _instance_images_lock = threading.Lock()
 
 
-def _remember_instance_image(url: str):
+def _remember_instance_image(url: str, answered_by: str):
+    """Keep a picture URL on the instance, if it is the instance that named it (not a fallback host)."""
     origin = _og_instance_origin()
-    if origin and url and _url_origin(url) == origin:
+    if origin and url and _url_origin(answered_by) == origin and _url_origin(url) == origin:
         with _instance_images_lock:
             _instance_images[url] = None
             while len(_instance_images) > 256:
@@ -4655,7 +4656,7 @@ def _fetch_instagram_og_data(url: str) -> tuple[str | None, str | None, str | No
                     if "image/" in content_type:
                         logger.info(f"Direct image returned by Instagram proxy {host} for {url}")
                         image_url = target_url
-                        _remember_instance_image(image_url)
+                        _remember_instance_image(image_url, target_url)
                         clean_path = path.strip("/")
                         parts = clean_path.split("/")
                         if len(parts) >= 2 and parts[1] in ("p", "reel", "reels"):
@@ -4726,7 +4727,7 @@ def _fetch_instagram_og_data(url: str) -> tuple[str | None, str | None, str | No
                 if parsed.query:
                     image_url += f"?{parsed.query}"
 
-            _remember_instance_image(image_url)
+            _remember_instance_image(image_url, target_url)
 
             # 5. Build formatted title / excerpt
             content_text = description or alt_text or ""

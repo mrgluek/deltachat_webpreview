@@ -57,7 +57,7 @@ Delta Chat bot designed to save web pages as complete, single self-contained HTM
 
    *Note: If it's a new account, a QR code will be printed to the logs for linking your Delta Chat device.*
 
-   *Updates:* run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v2.17.1` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` pings a healthcheck on start, success and failure.
+   *Updates:* run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v2.17.1` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` pings a healthcheck on start, success and failure. Build and update as root: `./data` and `./webpreview` belong to uid 10001 with mode 0700, and a build started by another user can fail on them (`can't stat '.../data'`, seen with Docker's classic builder).
 
 4. **Claim Admin Ownership:**
    While the bot has no administrator, its log shows a line with `/initadmin <token>` (`docker compose logs webpreview_bot | grep initadmin`). Send that line to the bot in a private message to become the administrator. Set `ADMIN_INIT_TOKEN` in `.env` to choose the token yourself.

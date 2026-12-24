@@ -34,7 +34,7 @@ def _animation(format, sizes):
     return buf.getvalue()
 
 
-def _growing_gif(small, large):
+def _growing_gif(small, large, disposal=0):
     """A GIF whose second frame is larger than the screen declared for the first one."""
     def parts(side, shade):
         buf = io.BytesIO()
@@ -43,7 +43,8 @@ def _growing_gif(small, large):
         return data, data.index(b",", 13)
     first, _ = parts(small, 1)
     second, start = parts(large, 2)
-    return first[:-1] + second[start:-1] + b";"
+    control = b"!\xf9\x04" + bytes((disposal << 2,)) + b"\x0a\x00\x00\x00"
+    return first[:-1] + control + second[start:-1] + b";"
 
 
 class JpegScans(unittest.TestCase):
@@ -91,6 +92,20 @@ class LaterFrames(unittest.TestCase):
                            ("tiff", _animation("TIFF", [16, 200]))):
             with self.subTest(name):
                 self.assertEqual(self._save(data), ((16, 16, False), (16, 16), 1))
+
+    def test_nothing_is_allocated_for_the_larger_frame(self):
+        allocated = []
+        real = Image.core.fill
+
+        def fill(mode, size, *args):
+            allocated.append(size)
+            return real(mode, size, *args)
+
+        pictures = [_growing_gif(16, 200, disposal) for disposal in (2, 3)]  # built before the watch starts
+        with patch.object(Image.core, "fill", fill):
+            for data in pictures:
+                self.assertEqual(self._save(data), ((16, 16, False), (16, 16), 1))
+        self.assertNotIn((200, 200), allocated)
 
     def test_ordinary_animations_are_kept(self):
         for format in ("GIF", "WEBP", "PNG"):

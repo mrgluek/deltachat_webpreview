@@ -2306,6 +2306,28 @@ def _is_image_url(url: str) -> bool:
 _ANIMATION_FORMATS = ("GIF", "WEBP", "PNG")
 
 
+class _CanvasGrew(Exception):
+    pass
+
+
+def _hold_gif_canvas(img):
+    """Make this GIF raise _CanvasGrew as soon as a frame would enlarge the canvas. Pillow sets the new
+    size first and may then allocate a buffer of the frame's size while still seeking to it."""
+    canvas = img.__dict__.pop("_size")
+
+    class HeldCanvas(type(img)):
+        @property
+        def _size(self):
+            return canvas
+
+        @_size.setter
+        def _size(self, value):
+            if value != canvas:
+                raise _CanvasGrew
+
+    img.__class__ = HeldCanvas
+
+
 def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80, still: bool = False) -> tuple[int, int, bool]:
     """
     Resizes (max_dim on longer side) and saves a PIL Image as WebP to dest (filepath or BytesIO).
@@ -2343,26 +2365,28 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80, still:
     if is_animated:
         frames = []
         durations = []
-        for frame in ImageSequence.Iterator(img):
-            if frame.size != (orig_width, orig_height):
-                # A GIF frame larger than the screen makes the canvas grow. Its pixels are not decoded
-                # yet: start again from the file and keep the first frame only.
-                img.fp.seek(0)
-                with Image.open(img.fp) as first:
-                    return _save_image_as_webp(first, dest, max_dim, quality, still=True)
-            dur = frame.info.get("duration", 100)
-            durations.append(dur if isinstance(dur, int) and dur > 0 else 100)
+        if img.format == "GIF":
+            _hold_gif_canvas(img)
+        try:
+            for frame in ImageSequence.Iterator(img):
+                dur = frame.info.get("duration", 100)
+                durations.append(dur if isinstance(dur, int) and dur > 0 else 100)
 
-            if new_width != orig_width or new_height != orig_height:
-                f = frame.resize((new_width, new_height), Image.Resampling.LANCZOS)  # a new image: no full-size copy first
-            else:
-                f = frame.copy()  # the iterator reuses its frame object
+                if new_width != orig_width or new_height != orig_height:
+                    f = frame.resize((new_width, new_height), Image.Resampling.LANCZOS)  # a new image: no full-size copy first
+                else:
+                    f = frame.copy()  # the iterator reuses its frame object
 
-            has_alpha = "transparency" in f.info or f.mode in ("RGBA", "LA", "P")
-            target_mode = "RGBA" if has_alpha else "RGB"
-            if f.mode != target_mode:
-                f = f.convert(target_mode)
-            frames.append(f)
+                has_alpha = "transparency" in f.info or f.mode in ("RGBA", "LA", "P")
+                target_mode = "RGBA" if has_alpha else "RGB"
+                if f.mode != target_mode:
+                    f = f.convert(target_mode)
+                frames.append(f)
+        except _CanvasGrew:
+            # start again from the file and keep the first frame only
+            img.fp.seek(0)
+            with Image.open(img.fp) as first:
+                return _save_image_as_webp(first, dest, max_dim, quality, still=True)
 
         loop = img.info.get("loop", 0)
         loop_val = loop if isinstance(loop, int) else 0

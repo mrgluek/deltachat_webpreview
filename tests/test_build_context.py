@@ -23,7 +23,8 @@ class BuildContext(unittest.TestCase):
 
     def test_settings_and_development_files_stay_out(self):
         for path in (".env", ".env.local", ".env.bak-20260101", ".env.example", "sub/.env", "bot.py.bak",
-                     "old.env.bak-1", "tests/test_x.py", ".pi/taskplane.json", "data/webpreview.db"):
+                     "old.env.bak-1", "docker-compose.yml.bak-20260101", "bot.py.bak-old", "update.log", ".update.lock",
+                     "tests/test_x.py", ".pi/taskplane.json", "data/webpreview.db"):
             with self.subTest(path):
                 self.assertTrue(_ignored(path, self.patterns))
 

@@ -17,5 +17,8 @@ README.md
 **/.env.*
 **/*.bak
 **/*.env.bak*
+**/*.bak-*
+**/*.log
+.update.lock
 tests/
 .pi/

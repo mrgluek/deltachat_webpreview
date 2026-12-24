@@ -9,7 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NOT_PASSED = {}
 
 _READ = re.compile(
-    r"""(?:os\.environ\.get|os\.getenv|os\.environ\[|_env_int\()\s*\(?\s*["']([A-Z][A-Z0-9_]*)["']"""
+    r"""(?:os\.environ\.get|os\.getenv|os\.environ\[|_env_int\(|_env_bool\()\s*\(?\s*["']([A-Z][A-Z0-9_]*)["']"""
 )
 
 

@@ -164,7 +164,7 @@ class RefusedUrls(Base):
     def test_early_url_check(self):
         self.dns["other.site-name.net"] = [ADDR]
         for url in ("http://x.ru:80@other.site-name.net/", "http://user@other.site-name.net/",
-                    "http://other.site-name.net\\@x.ru/", "http://other.site-name.net/a\\b",
+                    "http://other.site-name.net\\@x.ru/", "http://other.site-name.net\\a",
                     "http://x.ru%40other.site-name.net/"):
             self.assertTrue(bot._is_internal_or_invalid_url(url, resolve=False), url)
             self.assertFalse(bot._is_valid_image_url(url, resolve=False), url)
@@ -330,6 +330,33 @@ class ProxyGetsTheCheckedAddress(Base):
             names = [name.lower() for name, _value in self.direct[0].header_items()]
             self.assertNotIn("proxy-authorization", names, url)
             self.assertIn("user-agent", names, url)
+
+
+class Redirects(Base):
+    def test_proxy_settings_stay_with_the_proxy(self):
+        seen = []
+
+        class Origin(socketserver.BaseRequestHandler):
+            def handle(self):
+                seen.append(FakeProxy._read_head(self.request).decode("latin-1"))
+                self.request.sendall(OK)
+
+        origin = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Origin)
+        threading.Thread(target=origin.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(origin.server_close)
+        self.addCleanup(origin.shutdown)
+        port = origin.server_address[1]
+        target = f"http://direct.site-name.ru:{port}/page"
+        fake = self.proxy(auth="user:pa55", reply=lambda request: (
+            f"HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()))
+        self.dns["site-name.ru"] = [ADDR]
+        self.dns["direct.site-name.ru"] = ["127.0.0.1"]
+        with patch.dict(os.environ, {"no_proxy": "direct.site-name.ru"}), \
+                netsafe.private_origin("direct.site-name.ru", port):
+            self.assertEqual(self.fetch("http://site-name.ru/"), b"ok")
+        self.assertIn("proxy-authorization", fake.heads[0].lower())
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("proxy-authorization", seen[0].lower())
 
 
 if __name__ == "__main__":

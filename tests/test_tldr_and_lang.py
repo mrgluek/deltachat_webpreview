@@ -234,6 +234,8 @@ class TestTldrAndLang(unittest.TestCase):
         mock_contact.address = "user@example.com"
         mock_bot.rpc.get_contact.return_value = mock_contact
         database.set_config("admin_dc_email", "admin@example.com")
+        database.set_admin_fingerprint("A" * 40)
+        self.addCleanup(database.set_admin_fingerprint, "")
 
         # Regular user help text
         mock_is_admin.return_value = False

@@ -15,11 +15,11 @@ Delta Chat bot designed to save web pages as complete, single self-contained HTM
 - 💬 **Quote Reply Parsing:** Reply with `/preview` or `/archive` (without a URL) to any message containing links, and the bot will automatically extract and capture the first link in the quoted text.
 - ⏱️ **Rate Limiting:** Protects against abuse by rate-limiting regular users (15-second debounce) while allowing admins unlimited generations.
 - 🔄 **Multiple Mail Relays:** Supports multiple mail servers. Relay selection and failover are handled by the Delta Chat core (2.61+), which sends via the newest relay first and falls back to the next one if a relay is unreachable.
-- 🛡️ **Secure Administration:** Claim ownership with `/initadmin`. Admins bypass rate limits and have exclusive control over relays and statistics.
+- 🛡️ **Secure Administration:** Claim ownership with `/initadmin <token>`; the administrator is recognised by the key fingerprint. Admins bypass rate limits and have exclusive control over relays and statistics.
 - 🧹 **Automatic Cache Rotation & Efficiency Tracking:** Keeps disk usage low by automatically purging compiled HTML cache previews, banners, and AI summaries older than 24 hours. Tracks granular cache hits and misses in SQLite across OG cards, reader files, and AI summaries, reporting real-time cache efficiency and hit ratios via `/stats`.
 - 💾 **Direct File Downloads:** Automatically detects URLs pointing to document files (PDF, EPUB, DjVu, MS Office, LibreOffice, plain text/data files). Instead of attempting an HTML preview, the bot offers a `/download` command in groups or directly downloads/attaches the file in private chats (up to 50 MB limits, with chunked streaming).
 - 🤖 **Jina.ai Fallback Support:** Integrated Jina AI Reader (`r.jina.ai`) to resolve webpage titles, preview banners, and markdown-to-HTML text contents if the target site blocks standard user agents or readability parser fails to extract meaningful data (e.g. on anti-bot challenge pages), displaying a `🤖🌐` prefix. When Reader is requested, the bot checks the configured API key balance in a background thread, so the reply is not delayed, at most once an hour and privately warns the administrator in Delta Chat below 1,000,000 tokens. HTTP 402 (Payment Required) triggers a separate warning. Each warning is limited to once every 24 hours, with cooldowns persisted across restarts; there is no background polling. It automatically filters boilerplate navigation, ads, and footers, and strips tracking pixels/broken images to preserve privacy and presentation.
-- 📺 **Invidious & YT Bot Redirection:** Detects Invidious instances (alternative YouTube front-ends) by checking page description metadata. If `YT Bot` is present in the chat, the bot extracts the video ID and redirects it to a standard `youtu.be` link to be processed by `YT Bot`, completely bypassing WebPreview generation. It automatically learns detected instance domains and supports manual domain registration/management via admin commands.
+- 📺 **Invidious & YT Bot Redirection:** Detects Invidious instances (alternative YouTube front-ends) by checking page description metadata. If `YT Bot` is present in the chat, the bot extracts the video ID and redirects it to a standard `youtu.be` link to be processed by `YT Bot`, completely bypassing WebPreview generation. Detected domains are suggested to the admin in `/invidious_list` and registered with `/invidious_add` (`INVIDIOUS_AUTO_LEARN=true` registers them at once).
 - 🏛️ **Web Archive / KaraKeep / Archive.today / Ghostarchive Integration (`/keep <url>`):** Asynchronously save webpages across archiving services. When executed by the bot administrator with a configured [KaraKeep](https://karakeep.app/) instance, the URL is saved to KaraKeep first (with confirmation sent privately). The bot then attempts to archive the URL to the **Web Archive (Wayback Machine)** using a 120s timeout and official **Save Page Now 2 (SPN2)** authenticated API support. Only if the Web Archive fails or is unavailable does the bot fall back to **Archive.today** (with active mirror failover and optional proxy routing via `ARCHIVE_TODAY_PROXY_URL`) and **Ghostarchive** (`ghostarchive.org`).
 - 📱 **Telegram Post Previews (`t.me`):** Detects Telegram post links and scrapes them directly from the static public preview feed (`https://t.me/s/{channel}/{post_id}`), bypassing any JavaScript requirements. Extracts the post author, text content with preserved line breaks, and media/thumbnails. Caches the extracted markdown in the local SQLite database so `/preview` and `/archive` commands run entirely offline/instantaneously. When **TG Bridge** (`deltachat_telegram_bridge`) is present in the chat, Web Preview automatically yields Telegram post links to TG Bridge to avoid duplicate previews and ensure rich posts, media albums, and videos are delivered via TG Bridge's native MTProto / WebXDC integration.
 - 🗺️ **Google Maps Links:** Previews of Google Maps links (including `maps.app.goo.gl` short links) show a real map of the place with a marker, drawn from OpenStreetMap tiles; names and addresses are looked up via Nominatim when the link has no coordinates.
@@ -46,7 +46,7 @@ Delta Chat bot designed to save web pages as complete, single self-contained HTM
    docker compose run --rm webpreview_bot python bot.py init DCACCOUNT:server.tld
    ```
 
-   The admin can be set on the server (`docker compose run --rm webpreview_bot python set_admin.py`, see [Admin Management](#admin-management)) or later inside the bot chat with the `/initadmin` command.
+   The admin can be set on the server (`docker compose run --rm webpreview_bot python set_admin.py`, see [Admin Management](#admin-management)) or later inside the bot chat with the `/initadmin <token>` command.
 
 3. **Start the Bot:**
 
@@ -57,10 +57,10 @@ Delta Chat bot designed to save web pages as complete, single self-contained HTM
 
    *Note: If it's a new account, a QR code will be printed to the logs for linking your Delta Chat device.*
 
-   *Updates:* run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v2.17.1` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` pings a healthcheck on start, success and failure.
+   *Updates:* run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v2.17.1` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` pings a healthcheck on start, success and failure. Build and update as root: `./data` and `./webpreview` belong to uid 10001 with mode 0700, and a build started by another user can fail on them (`can't stat '.../data'`, seen with Docker's classic builder).
 
 4. **Claim Admin Ownership:**
-   Send `/initadmin` to the bot in a private message to become the administrator.
+   While the bot has no administrator, its log shows a line with `/initadmin <token>` (`docker compose logs webpreview_bot | grep initadmin`). Send that line to the bot in a private message to become the administrator. Set `ADMIN_INIT_TOKEN` in `.env` to choose the token yourself.
 
 ## Configuration
 
@@ -71,7 +71,9 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `DISPLAY_NAME` | Custom display name for the Delta Chat bot profile. | `WebPreview Bot` |
 | `STATUS_TEXT` | Custom bio/status description for the Delta Chat bot profile. | `I generate single-file HTML web previews in chats and groups...` |
 | `ALLOWED_BOT_EMAILS` | Comma-separated list of allowed bot emails. | *(Empty)* |
-| `OGINSTAGRAM_HOST` | Hostname of the [OGInstagram](https://github.com/seirenkr/OGInstagram) proxy instance for Instagram post/reel/profile embeds. | `oginstagram.com` |
+| `INVIDIOUS_AUTO_LEARN` | Register the domain of any page that describes itself as an Invidious front-end. Off: it is only suggested in `/invidious_list`. | `false` |
+| `ADMIN_INIT_TOKEN` | Token for `/initadmin` while there is no administrator, at least 8 characters. Empty: a random one is written to the log. | *(Empty)* |
+| `OGINSTAGRAM_HOST` | Hostname of the [OGInstagram](https://github.com/seirenkr/OGInstagram) proxy instance for Instagram post/reel/profile embeds. It may be on a private address (a container next to the bot): then the bot's Instagram lookups and the pictures the instance names reach that host and port, directly; links sent by users to it are refused like any private address. | `oginstagram.com` |
 | `JINA_API_KEY` | Optional API Key for Jina Reader (`r.jina.ai`) to raise rate limits (from 20 req/min to 500+). | *(Empty)* |
 | `JINA_PROXY_URL` | Optional dedicated proxy server URL for routing Jina Reader requests (if unset, Jina queries run directly). | *(Empty)* |
 | `GEMINI_API_KEY` | Optional Google Gemini API Key for enabling article TL;DR summarization (`/tldr`), AI question answering (`/ai`), and automatic short summaries in previews. | *(Empty)* |
@@ -81,6 +83,8 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `GOOGLE_CACHE_MINUTES` | Minutes an identical `/google` question (same text and chat language) is answered from memory instead of a new paid request. `0` turns it off. | `60` |
 | `GOOGLE_DAILY_LIMIT` | Most `/google` searches per rolling 24 hours for all users together. `0` means no limit. | `100` |
 | `GOOGLE_USER_DAILY_LIMIT` | Most `/google` searches per user per rolling 24 hours; the bot admin is exempt. `0` means no limit. | `10` |
+| `AI_DAILY_LIMIT` | Most AI requests (`/ai`, `/tldr`, summaries in previews) per rolling 24 hours for all users together. Cached answers are free, the bot admin is exempt, `0` means no limit. When it is reached, previews are sent without a summary. | `300` |
+| `AI_USER_DAILY_LIMIT` | The same per user. | `50` |
 | `GEMINI_MODELS` | Optional comma-separated list of Gemini/Gemma models for automatic fallback on rate limit (HTTP 429), overload (5xx), timeouts or retired models (HTTP 404, 24h cooldown). | `gemini-4-hydrogen,gemini-3.8-flash,gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemma-4-31b-it,gemma-4-26b-a4b-it` |
 | `GEMINI_TOOLS` | Optional comma-separated built-in Gemini tools for `/ai` only: `code_execution` (runs Python for exact maths), `url_context` (the model reads links itself), `google_search` (live web search, needs a paid Gemini key). Off by default. If a model or key rejects the tools, the same model is retried without them. Gemma models never get tools; answers are not cached for 24h while `google_search` is on. | *(Empty)* |
 | `AI_CONTEXT_CHARS` | Characters of article or quoted text `/ai` sends to the model as context (1000-200000). A larger value lets `/ai` read long articles whole, at the cost of slower answers and more tokens. | `16000` |
@@ -115,8 +119,12 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `JINA_MAX_CONCURRENT` | Jina Reader requests that run at once, for all users and all paths (`/tldr`, reader mode, preview fallback). A call that finds no free slot waits at most `JINA_QUEUE_WAIT_SECONDS`, then fails like any other Jina failure. Invalid: default; out of range: clamped to `1`-`4`. | `2` |
 | `JINA_QUEUE_WAIT_SECONDS` | How long a Jina call waits for a free `JINA_MAX_CONCURRENT` slot before it fails (the user can retry). `0` = fail at once. Invalid or negative: default; capped at `JINA_TIMEOUT_SECONDS`. A failed wait is not counted in the Jina budget and caches nothing. | `5` |
 | `WEB_JOB_SLOTS` | Automatic link previews and direct image links that run at the same time. | `4` |
-| `MAX_IMAGE_PIXELS` | Largest image the bot decodes (width x height), against decompression bombs and for peak memory: one job needs about 4 bytes per pixel, twice at the resize step. Larger images get no preview, except JPEGs (camera photos), which are decoded at 1/2, 1/4 or 1/8 size when that fits. Invalid: default; out of range: clamped to `4000000`-`100000000`. | `20000000` |
+| `MAX_IMAGE_PIXELS` | Largest image the bot decodes (width x height), against decompression bombs and for peak memory: one job needs about 4 bytes per pixel, twice at the resize step. Only JPEG, PNG, GIF, WebP and BMP are decoded. Larger images get no preview, except JPEGs (camera photos), which are decoded at 1/2, 1/4 or 1/8 size when that fits. Invalid: default; out of range: clamped to `4000000`-`100000000`. | `20000000` |
+| `MAX_PROGRESSIVE_JPEG_PIXELS` | Largest progressive (multi-scan) JPEG. The decoder holds the whole picture for these (2 to 8 bytes per pixel), whatever size the output is. | `25000000` |
+| `ARCHIVE_ISOLATE` | `/archive` and `/previewjs`: the parts of the saved page do not load from the internet when it is opened. | `true` |
+| `ARCHIVE_JAVASCRIPT` | Keep the page's JavaScript in archives. | `true` |
 | `MONOLITH_SLOTS` | `/archive` and `/previewjs` runs (monolith processes) at the same time. | `1` |
+| `MONOLITH_MEMORY_MB` | Memory one monolith run may allocate; a page that needs more fails with an error instead of taking the container down. `0` = no limit. | `1024` |
 | `JOB_QUEUE_LIMIT` | Running plus waiting jobs per pool (auto, heavy, archive); further requests get a ⏱ reaction instead of piling up. | `24` |
 | `HEAVY_HOURLY_GLOBAL` | `/preview`, `/archive`, `/webxdc`, `/download` and `/keep` jobs per hour, all chats together. | `200` |
 | `HEAVY_HOURLY_CHAT` | The same, per chat. | `40` |
@@ -137,12 +145,12 @@ The bot fetches addresses chosen by chat members, so the fetching code is built 
 
 - **Destinations:** private, loopback, link-local, CGNAT (`100.64.0.0/10`), Docker and all other non-global addresses, in IPv4, IPv6 and mapped forms, are refused. A name is resolved once, every address is checked, and the connection goes to the checked address (DNS rebinding cannot swap it); a DNS error blocks the request. `/archive` and `/previewjs` run `monolith` behind a local filtering proxy that applies the same rules to every page asset and redirect, with a minimal environment (no API keys, no proxy credentials).
 - **Time:** every socket has a wall-clock limit (20 s until the headers are in, 90 s in total; `/download` more), enforced by a reaper thread, so a server that sends one byte at a time cannot hold a worker.
-- **Proxied domains (`PROXY_DOMAINS`):** the bot fetches the page itself through `PROXY_URL` and extracts text locally with readability; Jina is only a fallback, through the separate `JINA_CRAWL_PROXY_URL`. Every configured proxy is used through `CONNECT` to the address the bot resolved (TLS and the `Host` header keep the name), so an HTTP proxy must allow `CONNECT`, on port 80 too for plain `http` links; where it refuses, the bot connects directly. Links with `user:password@` or a backslash are not accepted.
-- **Sizes:** pages are read up to 2 MB, images up to 10 MB and 40 megapixels (animations over 60 frames keep their first frame), API answers up to 4 MB, `/download` up to 50 MB; every fetch also has a total deadline.
+- **Proxied domains (`PROXY_DOMAINS`):** the bot fetches the page itself through `PROXY_URL` and extracts text locally with readability; Jina is only a fallback, through the separate `JINA_CRAWL_PROXY_URL`. Every configured proxy is used through `CONNECT` to the address the bot resolved (TLS and the `Host` header keep the name), so an HTTP proxy must allow `CONNECT`, on port 80 too for plain `http` links; where it refuses, the bot connects directly. `monolith` behind the local proxy sends plain `http` assets as ordinary requests to the resolved address instead, one request per connection. Links with `user:password@`, or with a backslash in the host part, are not accepted.
+- **Sizes:** pages are read up to 2 MB, images up to 10 MB and 20 megapixels (JPEG photos larger than that are decoded at a reduced size, progressive ones up to 25 megapixels; animations over 60 frames keep their first frame). Only common picture formats are decoded (JPEG, PNG, GIF, WebP, BMP), API answers up to 4 MB, `/download` up to 50 MB; every fetch also has a total deadline.
 - **Work:** the limits in the table above cap concurrent jobs, hourly heavy jobs, archive submissions, Jina calls and the disk the cache may use. A page can make the bot fetch at most 30 images.
-- **Admin:** once an admin fingerprint is stored, only that key is admin; the address counts only until a fingerprint is stored.
-- **Container:** runs as the unprivileged user `app` (uid 10001) with a read-only root file system, all capabilities dropped, `no-new-privileges`, and a pinned SHA-256 for the monolith binary. The entrypoint starts as root only to `chown` `./data` and `./webpreview` to uid 10001 on the first start after an upgrade (a one-time change of the owner of those host directories), then drops privileges.
-- `/archive` keeps the page's own JavaScript on purpose; open archives only if you trust them as much as the page.
+- **Admin:** only the stored key fingerprint is admin, never an address. While none is stored, the bot is claimed with `/initadmin <token>` (the token is in the log, or `ADMIN_INIT_TOKEN`). `set_admin.py` needs a fingerprint to set an admin.
+- **Container:** runs as the unprivileged user `app` (uid 10001) with a read-only root file system, all capabilities dropped, `no-new-privileges`, and a pinned SHA-256 for the monolith binary. The entrypoint starts as root only to `chown` `./data` and `./webpreview` to uid 10001 on the first start after an upgrade (a one-time change of the owner of those host directories), then drops privileges. Both directories and the files in them are readable by that user only (modes 0700 / 0600, set at every start); a backup job on the host has to run as root or as uid 10001.
+- `/archive` keeps the page's own JavaScript on purpose (`ARCHIVE_JAVASCRIPT=false` removes it). Archives carry a Content-Security-Policy that stops their pictures, styles, scripts, frames and requests from loading from the internet when opened, and connection hints (`preconnect`, `dns-prefetch`, `prefetch`) are taken out (`ARCHIVE_ISOLATE`). This does not stop a script or a link from leaving the page or contacting a server, so open archives only if you trust them as much as the page.
 
 ## Commands
 
@@ -160,7 +168,7 @@ The bot fetches addresses chosen by chat members, so the fetching code is built 
 - `/source` — Show primary and backup source code links 🔌.
 - `/donate` — Support project development ❤️.
 - `/help` — Show available commands and greeting info.
-- `/initadmin` — Claim administrative ownership (private chat only).
+- `/initadmin <token>` — Claim administrative ownership (private chat only, while there is no administrator).
 - `/transports` — Show mail relays: relay used for sending, send queue, incoming status and storage (Admin only).
 - `/addtransport` — Add a backup mail relay (Admin only, private 1:1 chat only).
 - `/rmtransport <addr>` — Remove a mail relay (Admin only).
@@ -200,6 +208,14 @@ Although we recommend using `/addtransport` in chat, you can also add a backup r
 3. Start the bot: `docker compose up -d`
 
 ## Development & Testing
+
+Build inputs are pinned: the base image by digest (`Dockerfile`), the workflow actions by commit, and every Python package with its hash in `requirements.txt`. To change a dependency, edit `requirements.in` and regenerate:
+
+```bash
+uv pip compile --universal --python-version 3.11 --generate-hashes --no-strip-extras requirements.in -o requirements.txt
+```
+
+Add `--upgrade` to move everything to the newest allowed versions. New releases of packages and of the base image are no longer picked up by a rebuild alone.
 
 The repository ships with a comprehensive `tests/` directory with `unittest` suites:
 

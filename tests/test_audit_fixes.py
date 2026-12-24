@@ -533,12 +533,10 @@ class AdminCheck(Setup):
         database.set_admin_fingerprint(self.ADMIN_FP)
         self.assertTrue(bot._is_dc_admin(self._bot(self.ADMIN_FP, addr="other@elsewhere.org"), 1, 52))
 
-    def test_email_matches_until_a_fingerprint_exists_and_pins_it(self):
+    def test_a_stored_address_alone_gives_no_rights(self):
         database.set_config("admin_dc_email", "admin@example.net")
-        self.assertTrue(bot._is_dc_admin(self._bot(self.ADMIN_FP), 1, 53))
-        self.assertEqual(database.get_admin_fingerprint(), self.ADMIN_FP)
-        bot._forget_admin_cache()
-        self.assertFalse(bot._is_dc_admin(self._bot("0ECC037BAD768C41CA99B1F5F0B80E7D5DB13122"), 1, 54))
+        self.assertFalse(bot._is_dc_admin(self._bot(self.ADMIN_FP), 1, 53))
+        self.assertFalse(database.get_admin_fingerprint())
 
     def test_result_is_cached(self):
         database.set_admin_fingerprint(self.ADMIN_FP)

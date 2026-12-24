@@ -15,6 +15,7 @@ import urllib.request
 import urllib.parse
 import urllib.error
 import hashlib
+import hmac
 import ipaddress
 import socket
 
@@ -22,6 +23,10 @@ from deltachat2 import events, MsgData
 from deltachat2 import EventType
 from deltachat2.events import RawEvent
 from deltabot_cli import BotCli
+
+# Databases, account keys and cache files are for the bot's own user. Set before `database` creates
+# its file; the core's RPC server inherits it.
+os.umask(0o077)
 
 import database
 import dc_fingerprint
@@ -57,6 +62,10 @@ DC_CONTACT_ID_SELF = 1
 _user_rate_limits: dict[int, float] = {}
 _rate_limit_lock = threading.Lock()
 RATE_LIMIT_SECONDS = 15
+
+# A fixed token for /initadmin (at least 8 characters). Empty: a random one is made and logged.
+ADMIN_INIT_TOKEN = os.environ.get("ADMIN_INIT_TOKEN", "").strip()
+ADMIN_INIT_TOKEN_MIN_CHARS = 8
 
 # Cache settings
 CACHE_DIR = os.path.join("data", "cache")
@@ -185,6 +194,21 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
     except ValueError:
         return default
 
+def _env_bool(name: str, default: bool) -> bool:
+    """A yes/no setting; anything that is neither keeps the default."""
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+# /archive and /previewjs: keep the saved page from loading its parts from the internet when it is
+# opened, and keep or drop its JavaScript.
+ARCHIVE_ISOLATE = _env_bool("ARCHIVE_ISOLATE", True)
+ARCHIVE_JAVASCRIPT = _env_bool("ARCHIVE_JAVASCRIPT", True)
+
 # /ai limits: characters of article/quoted text sent as context, and the Gemini output cap
 # (thinking models spend part of it on reasoning, so very low values give empty answers)
 AI_CONTEXT_CHARS = _env_int("AI_CONTEXT_CHARS", 16000, 1000, 200000)
@@ -218,6 +242,10 @@ GEMINI_SEARCH_MODELS = [m.strip().strip("'\"").removeprefix("models/").strip("/"
 GOOGLE_CACHE_MINUTES = _env_int("GOOGLE_CACHE_MINUTES", 60, 0, 1440)
 GOOGLE_DAILY_LIMIT = _env_int("GOOGLE_DAILY_LIMIT", 100, 0, 100000)        # all users together, 0 = no limit
 GOOGLE_USER_DAILY_LIMIT = _env_int("GOOGLE_USER_DAILY_LIMIT", 10, 0, 10000)  # per user (the admin is exempt), 0 = no limit
+# AI requests that reach a provider (/ai, /tldr, preview summaries; cached answers are free) per 24 hours.
+# The admin is exempt from both, 0 = no limit.
+AI_DAILY_LIMIT = _env_int("AI_DAILY_LIMIT", 300, 0, 100000)            # all users together
+AI_USER_DAILY_LIMIT = _env_int("AI_USER_DAILY_LIMIT", 50, 0, 10000)    # per user
 _google_cache: dict[str, tuple[float, "AIText"]] = {}
 _google_user_calls: dict[int, list[float]] = {}
 _google_lock = threading.Lock()
@@ -471,19 +499,64 @@ def _should_use_proxy(url: str) -> bool:
         pass
     return False
 
-def _og_exempt_host() -> str:
-    """Host from OGINSTAGRAM_HOST when the operator set it explicitly (it may be a private container)."""
+def _instance_base_url(host: str) -> str:
+    """Base URL of an Instagram embed host: http for a container name or an explicit port."""
+    if host.startswith(("http://", "https://")):
+        return host.rstrip("/")
+    if ":" in host or host.startswith("localhost") or "." not in host:
+        return f"http://{host.rstrip('/')}"
+    return f"https://{host.rstrip('/')}"
+
+
+def _url_origin(url: str) -> tuple[str, int] | None:
+    host = netsafe.url_host(url)
+    if not host:
+        return None
+    u = urllib.parse.urlsplit(url.strip())
+    return host, u.port or (443 if u.scheme.lower() == "https" else 80)
+
+
+def _og_instance_origin() -> tuple[str, int] | None:
+    """Host and port of OGINSTAGRAM_HOST when the operator set it (it may be a private container)."""
     if not _OGINSTAGRAM_HOST_EXPLICIT:
-        return ""
-    og_host = OGINSTAGRAM_HOST.lower()
-    if "://" in og_host:
-        og_host = og_host.split("://", 1)[1]
-    og_host = og_host.split("/")[0].split(":")[0]
-    # The public default (also what .env.example names) needs no exemption
-    return "" if og_host == "oginstagram.com" else og_host
+        return None
+    origin = _url_origin(_instance_base_url(OGINSTAGRAM_HOST))
+    # The public default (also what .env.example names) needs no allowance
+    return None if not origin or origin[0] == "oginstagram.com" else origin
 
 
-netsafe.EXEMPT_HOSTS.update(h for h in [_og_exempt_host()] if h)
+# Pictures the instance itself named on its own host and port: the only other URLs allowed there.
+_instance_images: collections.OrderedDict[str, None] = collections.OrderedDict()
+_instance_images_lock = threading.Lock()
+
+
+def _remember_instance_image(url: str, answered_by: str):
+    """Keep a picture URL on the instance, if it is the instance that named it (not a fallback host)."""
+    origin = _og_instance_origin()
+    if origin and url and _url_origin(answered_by) == origin and _url_origin(url) == origin:
+        with _instance_images_lock:
+            _instance_images[url] = None
+            while len(_instance_images) > 256:
+                _instance_images.popitem(last=False)
+
+
+def _instance_access(url: str, request: bool = False):
+    """Allow the configured instance for a request made to it (request=True) or for a picture it named."""
+    origin = _og_instance_origin()
+    if origin and url and _url_origin(url) == origin:
+        with _instance_images_lock:
+            known = url in _instance_images
+        if request or known:
+            return netsafe.private_origin(*origin)
+    return contextlib.nullcontext()
+
+
+def _resolves_privately(host: str, port: int) -> bool:
+    try:
+        netsafe.resolve_public(host, port, allow_private=False)
+    except netsafe.BlockedAddressError:
+        return True
+    return False
 
 
 def _is_internal_or_invalid_url(url: str, resolve: bool = True) -> bool:
@@ -500,11 +573,12 @@ def _is_internal_or_invalid_url(url: str, resolve: bool = True) -> bool:
         if not host:
             return True
         parsed = urllib.parse.urlparse(url)
-        if netsafe.static_host_blocked(host):
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        if netsafe.static_host_blocked(host, port=port):
             return True
         if resolve:
             try:
-                netsafe.resolve_public(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
+                netsafe.resolve_public(host, port)
             except netsafe.BlockedAddressError as e:
                 logger.debug(f"Blocked {redact_url(url)}: {e}")
                 return True
@@ -526,7 +600,14 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if _is_internal_or_invalid_url(target_url):
             logger.warning(f"Blocked redirect to internal/invalid URL: {target_url}")
             raise urllib.error.HTTPError(target_url, 403, "Redirect to internal/invalid URL forbidden", headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            # urllib copies every header of the old request; what a proxy opener added stays behind
+            # (it is added again if the new request goes through a proxy)
+            for name, _ in new.header_items():
+                if name.lower().startswith("proxy-"):
+                    new.remove_header(name)
+        return new
 
 # Install SafeRedirectHandler as default global opener for urllib.request.urlopen
 urllib.request.install_opener(urllib.request.build_opener(
@@ -567,6 +648,11 @@ def _urlopen(req_or_url, timeout=None):
     domain = netsafe.url_host(url)
     if not domain:
         raise urllib.error.URLError(netsafe.BlockedAddressError(f"URL not accepted: {redact_url(url)}"))
+
+    # A private OGInstagram instance is reached directly: no proxy is asked for a private address
+    port = _url_origin(url)[1]
+    if netsafe.is_exempt(domain, port) and _resolves_privately(domain, port):
+        return urllib.request.urlopen(req_or_url, timeout=timeout)
 
     # Jina AI Reader requests
     if domain == "r.jina.ai":
@@ -654,6 +740,10 @@ DOWNLOAD_DEADLINE = 180.0              # seconds for one /download file
 # allowed 40 MP (about 320 MB per job); 20 MP lets 8 jobs share the 2 GB container.
 MAX_IMAGE_PIXELS = _env_int("MAX_IMAGE_PIXELS", 20_000_000, 4_000_000, 100_000_000)
 MAX_JPEG_SOURCE_PIXELS = 200_000_000    # a JPEG may be this large in the header if draft() can reduce it
+# A progressive (or otherwise multi-scan) JPEG is different: the decoder holds every coefficient of the
+# full picture, 2 to 8 bytes per pixel, even when draft() reduces the output. So its limit is much lower
+# than MAX_JPEG_SOURCE_PIXELS: 25 MP is about 200 MB for one job, and several jobs run at once.
+MAX_MULTISCAN_JPEG_PIXELS = _env_int("MAX_PROGRESSIVE_JPEG_PIXELS", 25_000_000, 4_000_000, MAX_JPEG_SOURCE_PIXELS)
 MAX_ANIMATION_PIXELS = 200_000_000      # width x height x frames of one animation
 MAX_ANIMATION_FRAMES = 60               # more frames than this: only the first frame is kept
 # Pillow's WebP encoder takes all frames as a list, so every resized frame is held until the file is
@@ -691,16 +781,71 @@ def _read_api(response) -> bytes:
     return data
 
 
+class ImageRefused(ValueError):
+    """An image the bot does not decode: another format, unreadable, or over the pixel limits."""
+
+
+# Only these are decoded (MPO files are read as JPEG). For them the size in the header is the size the
+# decoder works with, which is what the limits are checked against.
+_PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP")
+
+
+def _jpeg_needs_full_buffer(fp) -> bool:
+    """True when the decoder has to hold the whole picture at once: a progressive JPEG, or a
+    sequential one written as several scans. Read from the marker segments, skipping what libjpeg
+    skips; a header that cannot be followed counts as True."""
+    fp.seek(0)
+    if fp.read(2) != b"\xff\xd8":
+        return True
+    components = 0
+    while True:
+        byte = fp.read(1)
+        while byte and byte != b"\xff":
+            byte = fp.read(1)
+        while byte == b"\xff":
+            byte = fp.read(1)
+        if not byte:
+            return True
+        marker = byte[0]
+        if marker in (0x00, 0x01) or 0xD0 <= marker <= 0xD8:  # no segment follows
+            continue
+        length = int.from_bytes(fp.read(2), "big")
+        if length < 2 or marker in (0xC2, 0xC6, 0xCA, 0xCE):  # progressive start of frame
+            return True
+        if marker == 0xDA:  # start of the first scan
+            scanned = fp.read(1)
+            return not scanned or scanned[0] < components
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):  # start of frame
+            segment = fp.read(length - 2)
+            if len(segment) < 6:
+                return True
+            components = segment[5]
+        else:
+            fp.seek(length - 2, 1)
+
+
 def _open_image(source) -> "Image.Image":
-    """Open image bytes (or a path) and refuse images over MAX_IMAGE_PIXELS before any pixel is decoded.
+    """Open a picture (bytes or a path) in one of the _PICTURE_FORMATS and refuse one over
+    MAX_IMAGE_PIXELS before any pixel is decoded.
 
     A JPEG over the limit is reduced to 1/2, 1/4 or 1/8 by the decoder (Image.draft) when that gets it
     under the limit; img.original_size then holds the real dimensions. Every other format is refused.
+    A multi-scan JPEG over MAX_MULTISCAN_JPEG_PIXELS is refused as well. Refusals raise ImageRefused.
     """
-    img = Image.open(io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source)
+    try:
+        img = Image.open(io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source,
+                         formats=_PICTURE_FORMATS)
+    except Exception as e:  # another format, broken data, or far over the limit
+        raise ImageRefused(f"not a picture the bot decodes: {e}") from e
     try:
         w, h = img.size
         img.original_size = (w, h)
+        if w * h > MAX_MULTISCAN_JPEG_PIXELS and img.format in ("JPEG", "MPO"):
+            position = img.fp.tell()
+            buffered = _jpeg_needs_full_buffer(img.fp)
+            img.fp.seek(position)
+            if buffered:
+                raise ImageRefused(f"progressive image too large to process ({w}x{h} pixels)")
         if w * h > MAX_IMAGE_PIXELS and w * h <= MAX_JPEG_SOURCE_PIXELS and img.format in ("JPEG", "MPO"):
             for scale in (2, 4, 8):
                 if -(-w // scale) * -(-h // scale) <= MAX_IMAGE_PIXELS:
@@ -708,7 +853,7 @@ def _open_image(source) -> "Image.Image":
                     break  # draft() may pick a smaller scale or none: the size is checked below
         rw, rh = img.size
         if rw * rh > MAX_IMAGE_PIXELS:
-            raise ValueError(f"image too large to process ({w}x{h} pixels)")
+            raise ImageRefused(f"image too large to process ({w}x{h} pixels)")
     except Exception:
         img.close()
         raise
@@ -871,6 +1016,12 @@ def _get_int_field(obj, *keys) -> int | None:
             return int(val)
     return None
 
+def _download_pending(msg) -> bool:
+    """True while the core still has to fetch (part of) the message."""
+    raw = getattr(msg, "download_state", None) if not isinstance(msg, dict) else msg.get("download_state")
+    return isinstance(raw, str) and raw.lower() in ("available", "inprogress")
+
+
 def _download_and_read_media_file(bot, accid, msg, timeout: float = 30.0) -> tuple[bytes | None, str | None, str | None]:
     """Ensures a message's attachment (image or audio) is downloaded and reads its bytes.
     Returns: (data, mime, media_type) where media_type is 'image', 'audio', or None.
@@ -910,6 +1061,8 @@ def _download_and_read_media_file(bot, accid, msg, timeout: float = 30.0) -> tup
             aud_mime = _detect_audio_mime(data, str(file_path), declared_mime=declared_mime)
             if aud_mime:
                 return data, aud_mime, "audio"
+            if data and not _download_pending(msg):
+                return None, None, None  # the whole file is here and is of another type
         except MediaTooLargeError:
             raise
         except Exception as e:
@@ -986,6 +1139,8 @@ def _download_and_read_media_file(bot, accid, msg, timeout: float = 30.0) -> tup
                 aud_mime = _detect_audio_mime(data, str(cur_path), declared_mime=cur_dec_mime or declared_mime)
                 if aud_mime:
                     return data, aud_mime, "audio"
+                if data and not _download_pending(curr_msg):
+                    break  # the whole file is here and is of another type: waiting will not change it
 
             raw_cur_ds = getattr(curr_msg, "download_state", None) if not isinstance(curr_msg, dict) else curr_msg.get("download_state")
             cur_d_state = raw_cur_ds.lower() if isinstance(raw_cur_ds, str) else ""
@@ -1105,6 +1260,11 @@ class AIText(str):
         obj.model = model
         return obj
 
+def _refuse_ai(bot, accid, chat_id, req_msg_id, reason: Exception):
+    _react(bot, accid, req_msg_id, "⏱")
+    _send(bot, accid, chat_id, str(reason))
+
+
 def _ai_model_tag(text) -> str:
     """Markdown suffix naming the model that produced an AI answer, e.g. ' *(gemini-3.8-flash)*'."""
     model = getattr(text, "model", None)
@@ -1116,6 +1276,24 @@ def _get_cached_ai(cache_key: str) -> "AIText | None":
 
 def _cache_ai(cache_key: str, text: str):
     database.add_cached_tldr(cache_key, text, getattr(text, "model", None))
+
+class AIBudgetExceeded(Exception):
+    """A daily AI limit is reached; the text is for the user."""
+
+
+def _reserve_ai_request():
+    """Count one AI request for the current job's user, or raise AIBudgetExceeded."""
+    user = _current_user_id()
+    if not AI_DAILY_LIMIT and not AI_USER_DAILY_LIMIT:
+        return
+    if user is not None and dc_bot_instance is not None and _is_dc_admin(dc_bot_instance, dc_accid, user):
+        return
+    reached = database.reserve_ai_request(user, AI_DAILY_LIMIT, AI_USER_DAILY_LIMIT)
+    if reached == "user":
+        raise AIBudgetExceeded(f"❌ You have used your {AI_USER_DAILY_LIMIT} AI requests (/ai, /tldr, preview summaries) for the last 24 hours. Please try again later.")
+    if reached == "global":
+        raise AIBudgetExceeded("❌ The bot has reached its daily limit of AI requests. Please try again later.")
+
 
 def _call_gemini_api(
     prompt: str,
@@ -1143,6 +1321,7 @@ def _call_gemini_api(
 
     if not _ai_available() or (not prompt and not target_media_bytes):
         return None
+    _reserve_ai_request()
 
     trace: list[tuple[str, str, str]] = []
     state = _new_ai_state()
@@ -2019,7 +2198,10 @@ def _format_preview_caption(title: str, url: str, mode: str, chat_id: int, jina_
         if article_text and article_text.strip():
             lang = database.get_chat_lang(chat_id)
             url_key = database.get_or_create_url_hash(url)
-            tldr = _summarize_text_with_gemini(article_text, title=clean_title, target_lang=lang, short_paragraph=True, url_key=url_key)
+            try:
+                tldr = _summarize_text_with_gemini(article_text, title=clean_title, target_lang=lang, short_paragraph=True, url_key=url_key)
+            except AIBudgetExceeded:
+                logger.info("Preview sent without a summary: daily AI limit reached")
         
     if tldr:
         return f"⚡ TL;DR{_ai_model_tag(tldr)}: {tldr}\n\n🔗 [{clean_title}]({url})"
@@ -2130,7 +2312,33 @@ def _is_image_url(url: str) -> bool:
         pass
     return False
 
-def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tuple[int, int, bool]:
+# Formats saved as animations. Frames of other multi-picture files (MPO, TIFF) are separate pictures
+# of any size, so only the first one is used.
+_ANIMATION_FORMATS = ("GIF", "WEBP", "PNG")
+
+
+class _CanvasGrew(Exception):
+    pass
+
+
+def _hold_gif_canvas(img):
+    """Keep the canvas of this GIF at its first size: raise _CanvasGrew on a frame that asks for another."""
+    canvas = img.__dict__.pop("_size")
+
+    class HeldCanvas(type(img)):
+        @property
+        def _size(self):
+            return canvas
+
+        @_size.setter
+        def _size(self, value):
+            if value != canvas:
+                raise _CanvasGrew
+
+    img.__class__ = HeldCanvas
+
+
+def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80, still: bool = False) -> tuple[int, int, bool]:
     """
     Resizes (max_dim on longer side) and saves a PIL Image as WebP to dest (filepath or BytesIO).
     Preserves animation if the source image is an animated GIF/WebP.
@@ -2148,9 +2356,10 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
             new_height = max_dim
             new_width = int(orig_width * (max_dim / orig_height))
 
-    n_frames = getattr(img, "n_frames", 1)
+    animatable = not still and getattr(img, "format", None) in _ANIMATION_FORMATS
+    n_frames = getattr(img, "n_frames", 1) if animatable else 1
     # Animations with too many frames would need n_frames * pixels of memory: keep the first frame only
-    is_animated = (getattr(img, "is_animated", False) and 1 < n_frames <= MAX_ANIMATION_FRAMES
+    is_animated = (animatable and getattr(img, "is_animated", False) and 1 < n_frames <= MAX_ANIMATION_FRAMES
                    and orig_width * orig_height <= MAX_ANIMATION_FRAME_PIXELS
                    and orig_width * orig_height * n_frames <= MAX_ANIMATION_PIXELS)
 
@@ -2166,20 +2375,28 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
     if is_animated:
         frames = []
         durations = []
-        for frame in ImageSequence.Iterator(img):
-            dur = frame.info.get("duration", 100)
-            durations.append(dur if isinstance(dur, int) and dur > 0 else 100)
+        if img.format == "GIF":
+            _hold_gif_canvas(img)
+        try:
+            for frame in ImageSequence.Iterator(img):
+                dur = frame.info.get("duration", 100)
+                durations.append(dur if isinstance(dur, int) and dur > 0 else 100)
 
-            if new_width != orig_width or new_height != orig_height:
-                f = frame.resize((new_width, new_height), Image.Resampling.LANCZOS)  # a new image: no full-size copy first
-            else:
-                f = frame.copy()  # the iterator reuses its frame object
+                if new_width != orig_width or new_height != orig_height:
+                    f = frame.resize((new_width, new_height), Image.Resampling.LANCZOS)  # a new image: no full-size copy first
+                else:
+                    f = frame.copy()  # the iterator reuses its frame object
 
-            has_alpha = "transparency" in f.info or f.mode in ("RGBA", "LA", "P")
-            target_mode = "RGBA" if has_alpha else "RGB"
-            if f.mode != target_mode:
-                f = f.convert(target_mode)
-            frames.append(f)
+                has_alpha = "transparency" in f.info or f.mode in ("RGBA", "LA", "P")
+                target_mode = "RGBA" if has_alpha else "RGB"
+                if f.mode != target_mode:
+                    f = f.convert(target_mode)
+                frames.append(f)
+        except _CanvasGrew:
+            # start again from the file and keep the first frame only
+            img.fp.seek(0)
+            with Image.open(img.fp, formats=("GIF",)) as first:
+                return _save_image_as_webp(first, dest, max_dim, quality, still=True)
 
         loop = img.info.get("loop", 0)
         loop_val = loop if isinstance(loop, int) else 0
@@ -2195,7 +2412,7 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80) -> tup
             method=4,
         )
     else:
-        if getattr(img, "n_frames", 1) > 1:
+        if n_frames > 1:
             img.seek(0)
         f = img
         if new_width != orig_width or new_height != orig_height:
@@ -2543,7 +2760,7 @@ def _is_valid_image_url(image_url: str | None, resolve: bool = False) -> bool:
       - Non-HTTP/HTTPS schemes (blob:, data:, javascript:, file:, about:, etc.)
       - URLs without a valid hostname
       - Localhost, loopback, private, CGNAT, reserved, or internal hosts/IPs
-        (unless matching an explicitly configured OGINSTAGRAM_HOST)
+        (except a picture the configured OGINSTAGRAM_HOST instance named on itself)
       - With resolve=True also names that resolve to such addresses or do not resolve
       - SVG vector images
     Without resolve there is no DNS lookup; the download itself is pinned to a validated address.
@@ -2562,13 +2779,15 @@ def _is_valid_image_url(image_url: str | None, resolve: bool = False) -> bool:
         if not host:
             return False
         parsed = urllib.parse.urlparse(url_clean)
-        if netsafe.static_host_blocked(host, block_example=False):
-            return False
-        if resolve:
-            try:
-                netsafe.resolve_public(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
-            except netsafe.BlockedAddressError:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        with _instance_access(url_clean):
+            if netsafe.static_host_blocked(host, block_example=False, port=port):
                 return False
+            if resolve:
+                try:
+                    netsafe.resolve_public(host, port)
+                except netsafe.BlockedAddressError:
+                    return False
 
         # Reject SVG images
         path = urllib.parse.unquote(parsed.path).lower()
@@ -2640,6 +2859,11 @@ def compress_image(image_bytes: bytes, max_width=800, quality=70) -> bytes:
 
 def _download_image_bytes(image_url: str, deadline: float | None = None) -> bytes | None:
     """Downloads image bytes (at most 10 MB, within a total deadline), trying fallback User-Agents."""
+    with _instance_access(image_url):
+        return _fetch_image_bytes(image_url, deadline)
+
+
+def _fetch_image_bytes(image_url: str, deadline: float | None) -> bytes | None:
     if not _is_valid_image_url(image_url):
         logger.debug(f"Skipping invalid or non-fetchable image URL: {image_url}")
         return None
@@ -3098,52 +3322,147 @@ def _generate_readability_preview(url: str, output_path: str) -> tuple[bool, str
         logger.error(f"Error in _generate_readability_preview: {e}")
         return False, str(e)
 
+# A base64 image in a src attribute, as monolith writes it. Searched for in the raw bytes: the page
+# is not parsed into a tree, which costs many times its size in memory.
+_INLINE_IMAGE_SRC = re.compile(
+    rb"""(?<![\w-])src\s*=\s*(["'])(data:image/[\w.+-]+(?:;[\w.+=-]+){0,3};base64,)([A-Za-z0-9+/=\s]+)\1""",
+    re.IGNORECASE)
+
+
 def compress_monolith_html(filepath: str):
     """
     Reads monolith HTML, finds all base64-encoded img tags,
-    compresses the images, and writes them back.
+    compresses the images, and writes them back. Everything else is copied byte for byte.
     """
+    tmp_path = filepath + ".tmp"
     try:
-        from bs4 import BeautifulSoup
-        import base64
-        
         if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
             return
-            
-        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+
+        with open(filepath, "rb") as f:
             content = f.read()
-            
-        soup = BeautifulSoup(content, BS_PARSER)
-        modified = False
-        
-        for img in soup.find_all('img'):
-            img_src = img.get('src', '')
-            if img_src and isinstance(img_src, str) and img_src.startswith('data:image/'):
+
+        view = memoryview(content)
+        done = 0        # bytes of content already written out
+        tag_start = -1  # the last "<" before the current match
+        searched = 0
+        changed = False
+        with open(tmp_path, "wb") as out:
+            for match in _INLINE_IMAGE_SRC.finditer(content):
+                lt = content.rfind(b"<", searched, match.start())
+                if lt >= 0:
+                    tag_start = lt
+                searched = match.start()
+                if tag_start < 0 or content[tag_start:tag_start + 4].lower() != b"<img":
+                    continue
                 try:
-                    # Extract mime type and base64 string
-                    if ',' in img_src:
-                        header, base64_data = img_src.split(',', 1)
-                        img_bytes = base64.b64decode(base64_data)
-                        
-                        # Only compress if it is reasonably large, e.g. > 10KB
-                        if len(img_bytes) > 10 * 1024:
-                            compressed = compress_image(img_bytes, max_width=800, quality=70)
-                            if len(compressed) < len(img_bytes):
-                                mime_type = "image/webp" if compressed.startswith(b"RIFF") else "image/jpeg"
-                                b64_str = base64.b64encode(compressed).decode('utf-8')
-                                img['src'] = f"data:{mime_type};base64,{b64_str}"
-                                modified = True
+                    img_bytes = base64.b64decode(match.group(3))
+                    # Only compress if it is reasonably large, e.g. > 10KB
+                    if len(img_bytes) <= 10 * 1024:
+                        continue
+                    compressed = compress_image(img_bytes, max_width=800, quality=70)
+                    if len(compressed) >= len(img_bytes):
+                        continue
+                    mime_type = b"image/webp" if compressed.startswith(b"RIFF") else b"image/jpeg"
+                    out.write(view[done:match.start(2)])
+                    out.write(b"data:" + mime_type + b";base64,")
+                    out.write(base64.b64encode(compressed))
+                    done = match.end(3)
+                    changed = True
                 except Exception as e:
                     logger.warning(f"Error compressing monolith base64 image: {e}")
-                    
-        if modified:
-            orig_size = os.path.getsize(filepath)
-            with open(filepath, 'w', encoding='utf-8') as f:
-                f.write(str(soup))
+            if changed:
+                out.write(view[done:])
+
+        if changed:
+            orig_size = len(content)
+            os.replace(tmp_path, filepath)
             comp_size = os.path.getsize(filepath)
             logger.info(f"Successfully compressed images in monolith HTML file {filepath} ({_format_size(orig_size)} -> {_format_size(comp_size)})")
     except Exception as e:
         logger.error(f"Error post-processing monolith file {filepath}: {e}")
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+
+# Link types that make a browser contact another server by itself; a Content-Security-Policy does not
+# stop them.
+_CONNECTION_HINTS = (b"preconnect", b"dns-prefetch", b"prefetch", b"prerender")
+_MAX_FRAME_DEPTH = 6
+# Tags and attributes as monolith writes them (it puts each frame into a data: URL or srcdoc).
+_LINK_TAG = re.compile(rb"""<link(?=[\s/>])(?:[^<>"']+|"[^"]*"|'[^']*')*+>""", re.IGNORECASE)
+_TAG_ATTRIBUTE = re.compile(rb"""([^\s"'<>/=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'<>]+))?""")
+_FRAME_URL = re.compile(rb"""(?<![\w-])(src|data)\s*=\s*"data:text/html([^",]*),([^"]*)\"""", re.IGNORECASE)
+_FRAME_SRCDOC = re.compile(rb"""(?<![\w-])srcdoc\s*=\s*"([^"]*)\"""", re.IGNORECASE)
+
+
+def _unescape_attribute(value: bytes) -> bytes:
+    for entity, char in ((b"&quot;", b'"'), (b"&lt;", b"<"), (b"&gt;", b">"), (b"&nbsp;", b"\xc2\xa0"), (b"&amp;", b"&")):
+        value = value.replace(entity, char)
+    return value
+
+
+def _link_without_hints(match) -> bytes:
+    """The <link> tag with the connection hints taken out of its rel; the tag itself stays."""
+    tag = match[0]
+    for attribute in _TAG_ATTRIBUTE.finditer(tag, len(b"<link")):
+        value = attribute[2]
+        if attribute[1].lower() != b"rel" or value is None:
+            continue
+        quote = value[:1] if value[:1] in (b'"', b"'") else b""
+        words = _unescape_attribute(value[1:-1] if quote else value).replace(b'"', b"").replace(b"'", b"").split()
+        kept = [w for w in words if w.lower() not in _CONNECTION_HINTS]
+        if len(kept) == len(words):
+            break
+        new = quote + b" ".join(kept) + quote if quote else b" ".join(kept) or b"none"
+        return tag[:attribute.start(2)] + new + tag[attribute.end(2):]
+    return tag
+
+
+def _without_connection_hints(page: bytes, depth: int = 0) -> bytes:
+    """A monolith page and the frames inside it, without connection hints. Other bytes stay as they are."""
+    def frame_url(match):
+        attribute, header, body = match[1], match[2], _unescape_attribute(match[3])
+        if depth >= _MAX_FRAME_DEPTH:
+            return attribute + b'="data:,"'
+        encoded = header.lower().endswith(b";base64")
+        try:
+            inner = base64.b64decode(body) if encoded else urllib.parse.unquote_to_bytes(body)
+        except ValueError:
+            return attribute + b'="data:,"'
+        cleaned = _without_connection_hints(inner, depth + 1)
+        if cleaned == inner:
+            return match[0]
+        if encoded:
+            header = header[:-len(b";base64")]
+        return attribute + b'="data:text/html' + header + b";base64," + base64.b64encode(cleaned) + b'"'
+
+    def srcdoc(match):
+        if depth >= _MAX_FRAME_DEPTH:
+            return b'srcdoc=""'
+        inner = _unescape_attribute(match[1])
+        cleaned = _without_connection_hints(inner, depth + 1)
+        if cleaned == inner:
+            return match[0]
+        return b'srcdoc="' + cleaned.replace(b"&", b"&amp;").replace(b'"', b"&quot;") + b'"'
+
+    page = _FRAME_SRCDOC.sub(srcdoc, page)
+    page = _FRAME_URL.sub(frame_url, page)
+    return _LINK_TAG.sub(_link_without_hints, page)
+
+
+def drop_connection_hints(filepath: str):
+    """Rewrite a monolith output file without connection hints."""
+    try:
+        with open(filepath, "rb") as f:
+            content = f.read()
+        cleaned = _without_connection_hints(content)
+        if cleaned != content:
+            with open(filepath, "wb") as f:
+                f.write(cleaned)
+    except Exception as e:
+        logger.error(f"Error post-processing monolith file {filepath}: {e}")
+
 
 def _is_anubis_blocked(filepath: str) -> bool:
 
@@ -3226,9 +3545,8 @@ def _forget_admin_cache():
 def _is_dc_admin(bot, accid, contact_id) -> bool:
     """Check if the given contact is the bot administrator.
 
-    With a stored admin fingerprint only the fingerprint counts, so a message that merely
-    claims the admin's address (another key) is not admin. The address alone is used only until
-    a fingerprint is stored; the first time the admin's key is seen it is then stored.
+    Only the key fingerprint counts, never the address: without a stored fingerprint there is no
+    admin until one is claimed with /initadmin or entered with set_admin.py.
     The answer is cached for a minute per contact: this runs for almost every message.
     """
     if contact_id <= 9:  # System contacts are never admin
@@ -3252,20 +3570,6 @@ def _is_dc_admin_uncached(bot, accid, contact_id) -> bool:
         if admin_fp:
             c_fp = _get_contact_fingerprint(bot, accid, contact_id)
             return bool(c_fp) and admin_fp.upper() in c_fp.upper().split(',')
-
-        # No fingerprint stored yet: fall back to the address, and pin the key now
-        admin_email = database.get_config("admin_dc_email")
-        if not admin_email:
-            return False
-        contact = bot.rpc.get_contact(accid, contact_id)
-        sender_email = contact.address
-        if sender_email and admin_email.lower().strip() == sender_email.lower().strip():
-            c_fp = _get_contact_fingerprint(bot, accid, contact_id, contact=contact)
-            if c_fp:
-                first_fp = c_fp.split(',')[0]
-                database.set_admin_fingerprint(first_fp)
-                logger.info(f"Automatically upgraded admin {admin_email} with fingerprint {first_fp[-8:]}")
-            return True
     except Exception as e:
         logger.error(f"Critical error in admin check: {e}")
     return False
@@ -4411,12 +4715,7 @@ def _fetch_instagram_og_data(url: str) -> tuple[str | None, str | None, str | No
                 hosts_to_try.append(fallback_host)
 
         for host in hosts_to_try:
-            if host.startswith(("http://", "https://")):
-                base_url = host.rstrip("/")
-            elif ":" in host or host.startswith("localhost") or "." not in host:
-                base_url = f"http://{host.rstrip('/')}"
-            else:
-                base_url = f"https://{host.rstrip('/')}"
+            base_url = _instance_base_url(host)
 
             target_url = f"{base_url}{path}"
             if parsed.query:
@@ -4429,13 +4728,14 @@ def _fetch_instagram_og_data(url: str) -> tuple[str | None, str | None, str | No
                     target_url,
                     headers={"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"}
                 )
-                with _urlopen(req, timeout=8) as response:
+                with _instance_access(target_url, request=True), _urlopen(req, timeout=8) as response:
                     content_type = response.headers.get("Content-Type", "").lower()
 
                     # Direct image returned by proxy
                     if "image/" in content_type:
                         logger.info(f"Direct image returned by Instagram proxy {host} for {url}")
                         image_url = target_url
+                        _remember_instance_image(image_url, target_url)
                         clean_path = path.strip("/")
                         parts = clean_path.split("/")
                         if len(parts) >= 2 and parts[1] in ("p", "reel", "reels"):
@@ -4505,6 +4805,8 @@ def _fetch_instagram_og_data(url: str) -> tuple[str | None, str | None, str | No
                     image_url = f"https://d.{host}{path}"
                 if parsed.query:
                     image_url += f"?{parsed.query}"
+
+            _remember_instance_image(image_url, target_url)
 
             # 5. Build formatted title / excerpt
             content_text = description or alt_text or ""
@@ -4805,6 +5107,7 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
             is_invidious = True
     except Exception:
         pass
+    known_invidious = is_invidious
 
     # First attempt with standard User-Agent
     html_head = None
@@ -4897,10 +5200,9 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
         if jina_warning:
             warning = jina_warning
 
-    if is_invidious:
+    if is_invidious and not known_invidious:
         try:
-            if not database.add_invidious_domain(domain):
-                logger.warning(f"Not saving Invidious domain {domain}: too many already registered")
+            _note_invidious_domain(domain)
         except Exception as db_err:
             logger.warning(f"Failed to save Invidious domain {domain} to config: {db_err}")
 
@@ -4994,6 +5296,11 @@ def _check_url_headers(url: str) -> tuple[str | None, int | str | None, str | No
         return "HTTP_ERROR", -1, str(e)
 
 def _download_cached_image(image_url: str, urlhash: str) -> str | None:
+    with _instance_access(image_url):
+        return _fetch_and_cache_image(image_url, urlhash)
+
+
+def _fetch_and_cache_image(image_url: str, urlhash: str) -> str | None:
     """
     Downloads an image URL and saves it in the persistent cache directory.
     Returns absolute path of the cached file, or None if failed.
@@ -5040,6 +5347,7 @@ def _download_cached_image(image_url: str, urlhash: str) -> str | None:
         return None
 
     # Try to compress and resize the image using Pillow (max 800px on the longer side, WebP format)
+    img = None
     try:
         import io
         from PIL import Image
@@ -5055,7 +5363,14 @@ def _download_cached_image(image_url: str, urlhash: str) -> str | None:
         comp_size_str = _format_size(os.path.getsize(cached_path))
         logger.info(f"Compressed OG image to WebP (animated={is_anim}): {width}x{height} -> {new_w}x{new_h} ({orig_size_str} -> {comp_size_str})")
         return cached_path
+    except ImageRefused as refused:
+        # not stored as it came either: the core would have to decode it
+        logger.warning(f"No preview image from {image_url}: {refused}")
+        return None
     except Exception as pillow_err:
+        if img is None or img.original_size[0] * img.original_size[1] > MAX_IMAGE_PIXELS:
+            logger.warning(f"No preview image from {image_url}: {pillow_err}")
+            return None
         logger.warning(f"Pillow image compression failed: {pillow_err}. Falling back to original bytes.")
         try:
             ext = ".jpg"
@@ -5384,12 +5699,23 @@ def _get_og_image_filepath(urlhash: str, cached_og: dict | None) -> str | None:
     return None
 
 MAX_MONOLITH_OUTPUT_BYTES = 50 * 1024 * 1024
+# Memory monolith may allocate, so that one very large page cannot take the whole container (0 = no limit)
+MONOLITH_MEMORY_MB = _env_int("MONOLITH_MEMORY_MB", 1024, 0, 16384)
+
+
+def _monolith_command(args: list) -> list:
+    """The monolith command line, under `prlimit` where the system has it (Linux)."""
+    prlimit = shutil.which("prlimit")
+    if not MONOLITH_MEMORY_MB or not prlimit:
+        return ["monolith", *args]
+    return [prlimit, f"--data={MONOLITH_MEMORY_MB * 1024 * 1024}", "--", "monolith", *args]
 
 
 def _run_monolith_job(url: str, output_path: str) -> tuple[int | None, str]:
     """Run monolith for /archive (with one retry for Anubis pages) from a worker thread."""
     def run(user_agent):
-        cmd = ["monolith", "-e", "-t", "60", "-u", user_agent, url, "-o", output_path]
+        options = (["-I"] if ARCHIVE_ISOLATE else []) + ([] if ARCHIVE_JAVASCRIPT else ["-j"])
+        cmd = _monolith_command(["-e", *options, "-t", "60", "-u", user_agent, url, "-o", output_path])
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
@@ -5625,6 +5951,9 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
             shutil.rmtree(tmpdir, ignore_errors=True)
             return
 
+        if ARCHIVE_ISOLATE:
+            drop_connection_hints(output_path)
+
         # Post-compress monolith inlined images to shrink the size!
         compress_monolith_html(output_path)
         title = _extract_title(output_path) or domain
@@ -5723,7 +6052,7 @@ def _handle_preview_command(bot, accid, event, mode: str):
               "Usage:\n"
               "• `/preview <url>` — Save page (compressed reader-mode, recommended)\n"
               "• `/webxdc <url>` — Save page as a WebXDC app 📱\n"
-              "• `/archive <url>` — Save page (full monolith with JS enabled)\n"
+              f"• `/archive <url>` — Save page (full monolith {'with JS enabled' if ARCHIVE_JAVASCRIPT else 'without JavaScript'})\n"
               "• Reply `/preview`, `/webxdc` or `/archive` to another message containing a link.")
         return
 
@@ -6507,6 +6836,8 @@ def _do_tldr(bot, accid, chat_id, req_msg_id, from_id, url: str):
         _send(bot, accid, chat_id, reply, requester=from_id, url=url, req_msg_id=req_msg_id)
         _react(bot, accid, req_msg_id, "☑️")
         database.add_preview_log(chat_id, from_id, url, title or "TL;DR", len(summary), 0)
+    except AIBudgetExceeded as e:
+        _refuse_ai(bot, accid, chat_id, req_msg_id, e)
     except Exception as e:
         logger.error(f"Error in /tldr command for {url}: {e}")
         _react(bot, accid, req_msg_id, "❌")
@@ -6540,6 +6871,8 @@ def _do_tldr_text(bot, accid, chat_id, req_msg_id, from_id, text: str):
         _send(bot, accid, chat_id, reply, requester=from_id, req_msg_id=req_msg_id)
         _react(bot, accid, req_msg_id, "☑️")
         database.add_preview_log(chat_id, from_id, "text_message", "Quoted Message", len(summary), 0)
+    except AIBudgetExceeded as e:
+        _refuse_ai(bot, accid, chat_id, req_msg_id, e)
     except Exception as e:
         logger.error(f"Error in text /tldr summarization: {e}")
         _react(bot, accid, req_msg_id, "❌")
@@ -6596,6 +6929,8 @@ def _do_tldr_audio(
         _send(bot, accid, chat_id, reply, requester=from_id, req_msg_id=req_msg_id)
         _react(bot, accid, req_msg_id, "☑️")
         database.add_preview_log(chat_id, from_id, "voice_message", "Voice/Audio Summary", len(summary), 0)
+    except AIBudgetExceeded as e:
+        _refuse_ai(bot, accid, chat_id, req_msg_id, e)
     except Exception as e:
         logger.error(f"Error in audio /tldr summarization: {e}")
         _react(bot, accid, req_msg_id, "❌")
@@ -6625,13 +6960,16 @@ def _handle_tldr_command(bot, accid, event):
                             user_id=msg.from_id, chat_id=msg.chat_id)
         return
 
-    # Check for audio / voice message attachment or quote/reply
+    # Attachments are downloaded and read by a job: waiting for one must not hold the event thread
+    _start_job_or_react(bot, accid, msg.id, _do_tldr_attachment_or_text, (bot, accid, msg, payload),
+                        user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
+
+def _do_tldr_attachment_or_text(bot, accid, msg, payload: str):
+    """/tldr without a link: a voice message or audio first, else the quoted or given text."""
     try:
         audio_bytes, audio_mime = _extract_audio_from_msg_or_quote(bot, accid, msg)
         if audio_bytes:
-            _start_job_or_react(bot, accid, msg.id, _do_tldr_audio,
-                                (bot, accid, msg.chat_id, msg.id, msg.from_id, audio_bytes, audio_mime or "audio/ogg", payload or None),
-                                user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
+            _do_tldr_audio(bot, accid, msg.chat_id, msg.id, msg.from_id, audio_bytes, audio_mime or "audio/ogg", payload or None)
             return
     except MediaTooLargeError:
         _react(bot, accid, msg.id, "❌")
@@ -6657,9 +6995,7 @@ def _handle_tldr_command(bot, accid, event):
             _send(bot, accid, msg.chat_id, "❌ Message is too short to summarize (minimum 50 characters).")
             return
 
-        _start_job_or_react(bot, accid, msg.id, _do_tldr_text,
-                            (bot, accid, msg.chat_id, msg.id, msg.from_id, clean_text),
-                            user_id=msg.from_id, chat_id=msg.chat_id, pool="heavy")
+        _do_tldr_text(bot, accid, msg.chat_id, msg.id, msg.from_id, clean_text)
         return
 
     _send(bot, accid, msg.chat_id,
@@ -6765,6 +7101,8 @@ def _do_ai_query(
             len(answer),
             len(target_media_bytes) if target_media_bytes else 0
         )
+    except AIBudgetExceeded as e:
+        _refuse_ai(bot, accid, chat_id, req_msg_id, e)
     except Exception as e:
         logger.error(f"Error in /ai query: {e}")
         _react(bot, accid, req_msg_id, "❌")
@@ -7220,13 +7558,10 @@ def download_command(bot, accid, event):
               "• Reply `/download` to another message containing a link.")
         return
 
-    # Spawn thread to run in background
-    t = threading.Thread(
-        target=_do_download, 
-        args=(bot, accid, msg.chat_id, msg.id, msg.from_id, url), 
-        daemon=True
-    )
-    t.start()
+    # Run in the background, within the global limits
+    _start_job_or_react(bot, accid, msg.id, _do_download,
+                        (bot, accid, msg.chat_id, msg.id, msg.from_id, url),
+                        user_id=msg.from_id, chat_id=msg.chat_id, heavy=True)
 
 @dc_cli.on(events.NewMessage(pattern=r"(?i)^/webpreview(?:@\w+)?(?:\s|$)", is_bot=None))
 def webpreview_command(bot, accid, event):
@@ -7276,7 +7611,7 @@ def get_help_text(bot, accid, from_id):
         f"**Commands:**\n"
         f"/preview <url> — Generate compressed reader-mode page (recommended)\n"
         f"/webxdc <url> — Generate WebXDC app from webpage 📱\n"
-        f"/archive <url> — Generate full page archive (with JS enabled)\n"
+        f"/archive <url> — Generate full page archive ({'with JS enabled' if ARCHIVE_JAVASCRIPT else 'without JavaScript'})\n"
         f"/tldr [url] — Generate AI summary of article, quoted text, or voice message ⚡\n"
         f"/ai [text] — Ask AI a question, transcribe voice, or analyze photo 🤖\n"
         f"/google <question> — Answer from live Google Search results 🔎\n"
@@ -7295,8 +7630,8 @@ def get_help_text(bot, accid, from_id):
     admin_fp = database.get_admin_fingerprint()
     is_actually_admin = _is_dc_admin(bot, accid, from_id)
     
-    if not admin_email:
-        help_text += "\n/initadmin — Claim bot ownership\n"
+    if not admin_fp:
+        help_text += "\n/initadmin <token> — Claim bot ownership (the token is in the bot's log)\n"
     elif is_actually_admin:
         fp_suffix = f" ({admin_fp[-8:].upper()})" if admin_fp else ""
         help_text += f"\n👑 **Admin:** `{admin_email}`{fp_suffix}\n"
@@ -7607,6 +7942,27 @@ def rmtransport_command(bot, accid, event):
         logger.error(f"Failed to remove transport: {e}")
         _send(bot, accid, msg.chat_id, "❌ Failed to remove transport. Check server logs for details.")
 
+def _admin_claim_token() -> str:
+    if ADMIN_INIT_TOKEN:
+        if len(ADMIN_INIT_TOKEN) >= ADMIN_INIT_TOKEN_MIN_CHARS:
+            return ADMIN_INIT_TOKEN
+        logger.warning(f"ADMIN_INIT_TOKEN is shorter than {ADMIN_INIT_TOKEN_MIN_CHARS} characters and is not used")
+    return database.get_or_create_admin_token()
+
+
+def _announce_admin_claim():
+    """Log how to claim the bot while no admin fingerprint is stored."""
+    if database.get_admin_fingerprint():
+        return
+    address = database.get_config("admin_dc_email")
+    if address:
+        logger.warning(f"An admin address ({address}) is stored without a key fingerprint: the address alone gives no admin rights")
+    token = _admin_claim_token()
+    if token == ADMIN_INIT_TOKEN:
+        token = "<the value of ADMIN_INIT_TOKEN>"  # chosen by the operator: not repeated in the log
+    logger.warning(f"No administrator. To claim the bot, send it this in a private chat: /initadmin {token}")
+
+
 @dc_cli.on(events.NewMessage(command="/initadmin"))
 def initadmin_command(bot, accid, event):
     msg = event.msg
@@ -7614,27 +7970,32 @@ def initadmin_command(bot, accid, event):
         _send(bot, accid, msg.chat_id, "❌ For security reasons, /initadmin can only be used in a private 1:1 chat with the bot.")
         return
 
-    admin_email = database.get_config("admin_dc_email")
-    admin_fp = database.get_admin_fingerprint()
-
-    if admin_email or admin_fp:
+    if database.get_admin_fingerprint():
         _send(bot, accid, msg.chat_id, "❌ Admin is already set. Use `set_admin.py` on the server to change.")
+        return
+
+    given = (event.payload or "").strip()
+    if not given or not hmac.compare_digest(given.encode("utf-8"), _admin_claim_token().encode("utf-8")):
+        _announce_admin_claim()  # the operator finds it in the log, also after a reset
+        _send(bot, accid, msg.chat_id,
+              "❌ Send `/initadmin <token>`. The token is in the bot's log on the server; `set_admin.py` prints it too.")
         return
 
     contact = bot.rpc.get_contact(accid, msg.from_id)
     email = contact.address
-    database.set_config("admin_dc_email", email)
-    _forget_admin_cache()
-
     fp = _get_contact_fingerprint(bot, accid, msg.from_id, contact=contact)
-    if fp:
-        first_fp = fp.split(',')[0]
-        database.set_admin_fingerprint(first_fp)
+    if not fp:
         _send(bot, accid, msg.chat_id,
-              f"✅ You are now the admin!\n\nEmail: `{email}`\nFingerprint: `{first_fp[-8:]}`")
-    else:
-        _send(bot, accid, msg.chat_id,
-              f"✅ You are now the admin!\n\nEmail: `{email}`\n⚠️ Fingerprint not available yet (will be used after key exchange).")
+              "❌ Your key is not known to the bot yet. Add the bot with its invite link or QR code, then send the command again.")
+        return
+
+    first_fp = fp.split(',')[0]
+    database.set_config("admin_dc_email", email)
+    database.set_admin_fingerprint(first_fp)
+    database.set_config("admin_init_token", "")
+    _forget_admin_cache()
+    _send(bot, accid, msg.chat_id,
+          f"✅ You are now the admin!\n\nEmail: `{email}`\nFingerprint: `{first_fp[-8:]}`")
 
 @dc_cli.on(events.NewMessage(command="/preview_exclude"))
 def preview_exclude_command(bot, accid, event):
@@ -7700,6 +8061,28 @@ def preview_exclusions_command(bot, accid, event):
         _send(bot, accid, msg.chat_id, reply)
     except Exception as e:
         _send(bot, accid, msg.chat_id, f"❌ Failed to list exclusions: {e}")
+
+# Off: a page that describes itself as an Invidious front-end is treated as one, but its domain is only
+# suggested in /invidious_list; the administrator adds it with /invidious_add. On: it is added at once.
+INVIDIOUS_AUTO_LEARN = _env_bool("INVIDIOUS_AUTO_LEARN", False)
+MAX_INVIDIOUS_SUGGESTIONS = 20
+_invidious_seen: collections.OrderedDict[str, None] = collections.OrderedDict()  # since the last start
+_invidious_seen_lock = threading.Lock()
+
+
+def _note_invidious_domain(domain: str):
+    if INVIDIOUS_AUTO_LEARN:
+        if not database.add_invidious_domain(domain):
+            logger.warning(f"Not saving Invidious domain {domain}: too many already registered")
+        return
+    if not re.fullmatch(r"[\w.-]{1,253}(:\d{1,5})?", domain):
+        return
+    with _invidious_seen_lock:
+        _invidious_seen.pop(domain, None)
+        _invidious_seen[domain] = None
+        while len(_invidious_seen) > MAX_INVIDIOUS_SUGGESTIONS:
+            _invidious_seen.popitem(last=False)
+
 
 def _clean_domain(domain_or_url: str) -> str:
     """Clean a domain input, extracting it from a full URL if necessary."""
@@ -7793,13 +8176,17 @@ def invidious_list_command(bot, accid, event):
 
     try:
         domains = database.list_invidious_domains()
-        if not domains:
-            _send(bot, accid, msg.chat_id, "No custom Invidious domains registered.")
-            return
-
-        reply = "📺 **Registered Invidious Domains:**\n\n"
-        for idx, dom in enumerate(domains, 1):
-            reply += f"{idx}. `{dom}`\n"
+        if domains:
+            reply = "📺 **Registered Invidious Domains:**\n\n"
+            for idx, dom in enumerate(domains, 1):
+                reply += f"{idx}. `{dom}`\n"
+        else:
+            reply = "No custom Invidious domains registered.\n"
+        with _invidious_seen_lock:
+            seen = [dom for dom in _invidious_seen if _clean_domain(dom) not in domains]
+        if seen:
+            reply += "\nSeen since the last start, not registered:\n"
+            reply += "".join(f"• `/invidious_add {dom}`\n" for dom in seen)
         _send(bot, accid, msg.chat_id, reply)
     except Exception as e:
         logger.error(f"Failed to list Invidious domains: {e}")
@@ -8325,9 +8712,9 @@ def on_start(bot, args):
     # Show configured admin and transports
     admin_email = database.get_config("admin_dc_email")
     admin_fp = database.get_admin_fingerprint()
-    if admin_email:
-        fp_suffix = f" ({admin_fp[-8:].upper()})" if admin_fp else ""
-        print(f"Bot Administrator: {admin_email}{fp_suffix}")
+    if admin_email and admin_fp:
+        print(f"Bot Administrator: {admin_email} ({admin_fp[-8:].upper()})")
+    _announce_admin_claim()
     
     try:
         transports = bot.rpc.list_transports(accid)

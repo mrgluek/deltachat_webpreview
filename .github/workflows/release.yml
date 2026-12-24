@@ -16,7 +16,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Check the version and take the notes from CHANGELOG.md
         run: |
@@ -48,7 +48,7 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     container:
-      image: curlimages/curl:latest
+      image: curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
     steps:
       - name: Send notification
         env:

@@ -1,5 +1,6 @@
 import os
 import time
+import secrets
 import sqlite3
 import threading
 
@@ -253,6 +254,14 @@ def get_admin_fingerprint() -> str | None:
 def set_admin_fingerprint(fp: str):
     """Set the admin DC fingerprint."""
     set_config("admin_dc_fingerprint", fp)
+
+def get_or_create_admin_token() -> str:
+    """The token /initadmin asks for while no admin fingerprint is stored; kept until it is used."""
+    token = get_config("admin_init_token")
+    if not token:
+        token = secrets.token_hex(8)
+        set_config("admin_init_token", token)
+    return token
 
 def add_preview_log(chat_id: int, from_id: int, url: str, title: str, filesize: int, with_js: bool):
     """Record a preview generation in the history."""
@@ -518,6 +527,28 @@ def count_api_calls_since(service: str, seconds: int) -> int:
                 (service, int(seconds))
             )
             return cursor.fetchone()[0]
+        finally:
+            conn.close()
+
+def reserve_ai_request(user_id, global_limit: int, user_limit: int) -> str | None:
+    """Count one AI request against the rolling 24 hours. Returns "user" or "global" when that limit
+    (0 = none) is already reached, and then records nothing; otherwise None. One connection."""
+    with _lock:
+        conn = _connect()
+        try:
+            def used(service):
+                return conn.execute(
+                    "SELECT COUNT(*) FROM api_log WHERE service = ? AND created_at >= CAST(strftime('%s','now') AS INTEGER) - 86400",
+                    (service,)).fetchone()[0]
+            if user_limit and user_id is not None and used(f"ai_request:{user_id}") >= user_limit:
+                return "user"
+            if global_limit and used("ai_request") >= global_limit:
+                return "global"
+            services = ["ai_request"] + ([f"ai_request:{user_id}"] if user_id is not None else [])
+            conn.executemany("INSERT INTO api_log (service, created_at) VALUES (?, CAST(strftime('%s','now') AS INTEGER))",
+                             [(service,) for service in services])
+            conn.commit()
+            return None
         finally:
             conn.close()
 

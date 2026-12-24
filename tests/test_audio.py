@@ -191,10 +191,11 @@ class TestAudioSupport(unittest.TestCase):
         self.assertEqual(summary2, "The speaker discussed the quarterly budget.")
         self.assertEqual(mock_urlopen.call_count, 1)
 
+    @patch("bot._start_job", side_effect=lambda target, args=(), **kw: target(*args) or True)
     @patch("bot._extract_audio_from_msg_or_quote")
     @patch("bot._react")
     @patch("bot._send")
-    def test_handle_tldr_command_oversized_audio(self, mock_send, mock_react, mock_extract):
+    def test_handle_tldr_command_oversized_audio(self, mock_send, mock_react, mock_extract, mock_job):
         mock_extract.side_effect = bot.MediaTooLargeError("File exceeds 20 MB limit.")
         mock_bot = MagicMock()
         event = MockEvent(chat_id=1, msg_id=501, text="/tldr")

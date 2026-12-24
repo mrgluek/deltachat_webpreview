@@ -666,8 +666,7 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                 except (OSError, ValueError) as e:
                     client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                     return
-                # A tunnel goes to one checked address. A plain request is forwarded alone: a further one on
-                # this connection would be read by the other side without any check.
+                # A tunnel goes to one checked address. A plain request is one request per connection.
                 self._relay(client, remote, one_response=method != "CONNECT")
             finally:
                 srv.slots.release()

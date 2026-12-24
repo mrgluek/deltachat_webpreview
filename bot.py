@@ -780,8 +780,13 @@ def _read_api(response) -> bytes:
     return data
 
 
-class ImageTooLarge(ValueError):
-    """An image over the pixel limits."""
+class ImageRefused(ValueError):
+    """An image the bot does not decode: another format, unreadable, or over the pixel limits."""
+
+
+# Only these are decoded (MPO files are read as JPEG). For them the size in the header is the size the
+# decoder works with, which is what the limits are checked against.
+_PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP")
 
 
 def _jpeg_needs_full_buffer(fp) -> bool:
@@ -819,13 +824,18 @@ def _jpeg_needs_full_buffer(fp) -> bool:
 
 
 def _open_image(source) -> "Image.Image":
-    """Open image bytes (or a path) and refuse images over MAX_IMAGE_PIXELS before any pixel is decoded.
+    """Open a picture (bytes or a path) in one of the _PICTURE_FORMATS and refuse one over
+    MAX_IMAGE_PIXELS before any pixel is decoded.
 
     A JPEG over the limit is reduced to 1/2, 1/4 or 1/8 by the decoder (Image.draft) when that gets it
     under the limit; img.original_size then holds the real dimensions. Every other format is refused.
-    A multi-scan JPEG over MAX_MULTISCAN_JPEG_PIXELS is refused as well. Refusals raise ImageTooLarge.
+    A multi-scan JPEG over MAX_MULTISCAN_JPEG_PIXELS is refused as well. Refusals raise ImageRefused.
     """
-    img = Image.open(io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source)
+    try:
+        img = Image.open(io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source,
+                         formats=_PICTURE_FORMATS)
+    except Exception as e:  # another format, broken data, or far over the limit
+        raise ImageRefused(f"not a picture the bot decodes: {e}") from e
     try:
         w, h = img.size
         img.original_size = (w, h)
@@ -834,7 +844,7 @@ def _open_image(source) -> "Image.Image":
             buffered = _jpeg_needs_full_buffer(img.fp)
             img.fp.seek(position)
             if buffered:
-                raise ImageTooLarge(f"progressive image too large to process ({w}x{h} pixels)")
+                raise ImageRefused(f"progressive image too large to process ({w}x{h} pixels)")
         if w * h > MAX_IMAGE_PIXELS and w * h <= MAX_JPEG_SOURCE_PIXELS and img.format in ("JPEG", "MPO"):
             for scale in (2, 4, 8):
                 if -(-w // scale) * -(-h // scale) <= MAX_IMAGE_PIXELS:
@@ -842,7 +852,7 @@ def _open_image(source) -> "Image.Image":
                     break  # draft() may pick a smaller scale or none: the size is checked below
         rw, rh = img.size
         if rw * rh > MAX_IMAGE_PIXELS:
-            raise ImageTooLarge(f"image too large to process ({w}x{h} pixels)")
+            raise ImageRefused(f"image too large to process ({w}x{h} pixels)")
     except Exception:
         img.close()
         raise
@@ -2311,8 +2321,7 @@ class _CanvasGrew(Exception):
 
 
 def _hold_gif_canvas(img):
-    """Make this GIF raise _CanvasGrew as soon as a frame would enlarge the canvas. Pillow sets the new
-    size first and may then allocate a buffer of the frame's size while still seeking to it."""
+    """Keep the canvas of this GIF at its first size: raise _CanvasGrew on a frame that asks for another."""
     canvas = img.__dict__.pop("_size")
 
     class HeldCanvas(type(img)):
@@ -2385,7 +2394,7 @@ def _save_image_as_webp(img, dest, max_dim: int = 800, quality: int = 80, still:
         except _CanvasGrew:
             # start again from the file and keep the first frame only
             img.fp.seek(0)
-            with Image.open(img.fp) as first:
+            with Image.open(img.fp, formats=("GIF",)) as first:
                 return _save_image_as_webp(first, dest, max_dim, quality, still=True)
 
         loop = img.info.get("loop", 0)
@@ -5258,6 +5267,7 @@ def _fetch_and_cache_image(image_url: str, urlhash: str) -> str | None:
         return None
 
     # Try to compress and resize the image using Pillow (max 800px on the longer side, WebP format)
+    img = None
     try:
         import io
         from PIL import Image
@@ -5273,11 +5283,14 @@ def _fetch_and_cache_image(image_url: str, urlhash: str) -> str | None:
         comp_size_str = _format_size(os.path.getsize(cached_path))
         logger.info(f"Compressed OG image to WebP (animated={is_anim}): {width}x{height} -> {new_w}x{new_h} ({orig_size_str} -> {comp_size_str})")
         return cached_path
-    except (ImageTooLarge, Image.DecompressionBombError) as too_large:
+    except ImageRefused as refused:
         # not stored as it came either: the core would have to decode it
-        logger.warning(f"No preview image from {image_url}: {too_large}")
+        logger.warning(f"No preview image from {image_url}: {refused}")
         return None
     except Exception as pillow_err:
+        if img is None or img.original_size[0] * img.original_size[1] > MAX_IMAGE_PIXELS:
+            logger.warning(f"No preview image from {image_url}: {pillow_err}")
+            return None
         logger.warning(f"Pillow image compression failed: {pillow_err}. Falling back to original bytes.")
         try:
             ext = ".jpg"

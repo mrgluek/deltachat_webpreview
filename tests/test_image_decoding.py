@@ -58,7 +58,7 @@ class JpegScans(unittest.TestCase):
 
     def test_limit_for_progressive_jpegs(self):
         with patch.multiple(bot, MAX_IMAGE_PIXELS=1_000_000, MAX_MULTISCAN_JPEG_PIXELS=2_000_000):
-            with self.assertRaises(bot.ImageTooLarge):
+            with self.assertRaises(bot.ImageRefused):
                 bot._open_image(_jpeg(1800, progressive=True))
             for data in (_jpeg(1800), _jpeg(1400, progressive=True)):
                 with bot._open_image(data) as img:
@@ -79,6 +79,57 @@ class JpegScans(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
 
 
+def _picture(format, side=16):
+    buf = io.BytesIO()
+    Image.new("RGBA" if format in ("ICO", "ICNS") else "RGB", (side, side), (10, 20, 30)).save(buf, format)
+    return buf.getvalue()
+
+
+class Formats(unittest.TestCase):
+    """Only common picture formats are decoded; anything else is not passed on either."""
+
+    def _cache(self, data):
+        response = MagicMock()
+        response.headers = {"Content-Type": "image/jpeg"}
+        cm = MagicMock()
+        cm.__enter__.return_value = response
+        with patch.object(bot, "_urlopen", return_value=cm), patch.object(bot, "_read_body", return_value=data):
+            path = bot._download_cached_image("https://example.org/a.jpg", "formattest")
+        if path:
+            self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def test_common_formats(self):
+        for format in ("JPEG", "PNG", "GIF", "WEBP", "BMP", "MPO"):
+            with self.subTest(format):
+                with bot._open_image(_picture(format)) as img:
+                    img.load()
+                self.assertTrue(self._cache(_picture(format)).endswith(".webp"))
+
+    def test_other_formats_are_refused(self):
+        for format in ("ICO", "ICNS", "TIFF", "AVIF", "PPM"):
+            with self.subTest(format):
+                data = _picture(format, 128 if format == "ICNS" else 16)
+                with self.assertRaises(bot.ImageRefused):
+                    bot._open_image(data)
+                self.assertIsNone(self._cache(data))
+                self.assertEqual(bot.compress_image(data), data)
+
+    def test_data_that_cannot_be_opened_is_not_passed_on(self):
+        for data in (b"not a picture", _picture("PNG")[:20], _picture("WEBP")[:30]):
+            with self.subTest(data[:12]):
+                self.assertIsNone(self._cache(data))
+
+    def test_a_large_picture_that_fails_to_decode_is_not_passed_on(self):
+        with patch.object(bot, "MAX_IMAGE_PIXELS", 1_000_000):
+            self.assertIsNone(self._cache(_jpeg(1800)[:-400]))
+
+    def test_a_small_picture_that_fails_to_decode_is_kept_as_before(self):
+        data = _jpeg(600)[:-200]
+        with open(self._cache(data), "rb") as f:
+            self.assertEqual(f.read(), data)
+
+
 class LaterFrames(unittest.TestCase):
     def _save(self, data):
         out = io.BytesIO()
@@ -88,8 +139,7 @@ class LaterFrames(unittest.TestCase):
             return result, saved.size, getattr(saved, "n_frames", 1)
 
     def test_a_larger_later_frame_leaves_a_still_picture(self):
-        for name, data in (("gif", _growing_gif(16, 200)), ("mpo", _animation("MPO", [16, 200])),
-                           ("tiff", _animation("TIFF", [16, 200]))):
+        for name, data in (("gif", _growing_gif(16, 200)), ("mpo", _animation("MPO", [16, 200]))):
             with self.subTest(name):
                 self.assertEqual(self._save(data), ((16, 16, False), (16, 16), 1))
 

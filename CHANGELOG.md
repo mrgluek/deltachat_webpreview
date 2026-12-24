@@ -10,7 +10,7 @@ All notable changes to the Delta Chat WebPreview Bot will be documented in this 
 - **`/download <url>`** runs in the same job pool, queue and hourly budgets as the other heavy commands.
 - **Memory limits.** One `monolith` run may allocate 1 GB (`MONOLITH_MEMORY_MB`). Images in archives are recompressed without parsing the whole page. Progressive (multi-scan) JPEGs over 25 MP get no preview (`MAX_PROGRESSIVE_JPEG_PIXELS`), a refused image is no longer sent in its original form, and MPO files are shown as still pictures.
 - **Only common picture formats are decoded** (JPEG, PNG, GIF, WebP, BMP). Other formats, such as AVIF, TIFF and ICO, get no preview.
-- **`/archive` and `/previewjs`** pages no longer load anything from the internet when opened (`ARCHIVE_ISOLATE`). JavaScript is kept; `ARCHIVE_JAVASCRIPT=false` removes it.
+- **`/archive` and `/previewjs`** pages no longer load pictures, styles, scripts or frames from the internet when opened, and connection hints are taken out (`ARCHIVE_ISOLATE`). JavaScript is kept (`ARCHIVE_JAVASCRIPT=false` removes it); a script or a link can still leave the page.
 - **Invidious.** Detected domains are suggested in `/invidious_list` instead of being registered (`INVIDIOUS_AUTO_LEARN=true` for the old behaviour).
 - **`OGINSTAGRAM_HOST` on a private address** serves the bot's Instagram lookups and pictures only; links that users send to that host are not fetched.
 - **File modes.** `data/` and `webpreview/` are kept readable by the bot's user only (0700 / 0600); a backup job on the host has to run as root or as uid 10001.

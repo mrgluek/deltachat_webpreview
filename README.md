@@ -121,7 +121,7 @@ The bot can be configured using environment variables in `docker-compose.yml` or
 | `WEB_JOB_SLOTS` | Automatic link previews and direct image links that run at the same time. | `4` |
 | `MAX_IMAGE_PIXELS` | Largest image the bot decodes (width x height), against decompression bombs and for peak memory: one job needs about 4 bytes per pixel, twice at the resize step. Only JPEG, PNG, GIF, WebP and BMP are decoded. Larger images get no preview, except JPEGs (camera photos), which are decoded at 1/2, 1/4 or 1/8 size when that fits. Invalid: default; out of range: clamped to `4000000`-`100000000`. | `20000000` |
 | `MAX_PROGRESSIVE_JPEG_PIXELS` | Largest progressive (multi-scan) JPEG. The decoder holds the whole picture for these (2 to 8 bytes per pixel), whatever size the output is. | `25000000` |
-| `ARCHIVE_ISOLATE` | `/archive` and `/previewjs`: the saved page cannot load anything from the internet when it is opened. | `true` |
+| `ARCHIVE_ISOLATE` | `/archive` and `/previewjs`: the parts of the saved page do not load from the internet when it is opened. | `true` |
 | `ARCHIVE_JAVASCRIPT` | Keep the page's JavaScript in archives. | `true` |
 | `MONOLITH_SLOTS` | `/archive` and `/previewjs` runs (monolith processes) at the same time. | `1` |
 | `MONOLITH_MEMORY_MB` | Memory one monolith run may allocate; a page that needs more fails with an error instead of taking the container down. `0` = no limit. | `1024` |
@@ -150,7 +150,7 @@ The bot fetches addresses chosen by chat members, so the fetching code is built 
 - **Work:** the limits in the table above cap concurrent jobs, hourly heavy jobs, archive submissions, Jina calls and the disk the cache may use. A page can make the bot fetch at most 30 images.
 - **Admin:** only the stored key fingerprint is admin, never an address. While none is stored, the bot is claimed with `/initadmin <token>` (the token is in the log, or `ADMIN_INIT_TOKEN`). `set_admin.py` needs a fingerprint to set an admin.
 - **Container:** runs as the unprivileged user `app` (uid 10001) with a read-only root file system, all capabilities dropped, `no-new-privileges`, and a pinned SHA-256 for the monolith binary. The entrypoint starts as root only to `chown` `./data` and `./webpreview` to uid 10001 on the first start after an upgrade (a one-time change of the owner of those host directories), then drops privileges. Both directories and the files in them are readable by that user only (modes 0700 / 0600, set at every start); a backup job on the host has to run as root or as uid 10001.
-- `/archive` keeps the page's own JavaScript on purpose (`ARCHIVE_JAVASCRIPT=false` removes it). Archives carry a Content-Security-Policy that stops them loading anything from the internet when opened (`ARCHIVE_ISOLATE`); this does not stop a script or a link from navigating away, so open archives only if you trust them as much as the page.
+- `/archive` keeps the page's own JavaScript on purpose (`ARCHIVE_JAVASCRIPT=false` removes it). Archives carry a Content-Security-Policy that stops their pictures, styles, scripts, frames and requests from loading from the internet when opened, and connection hints (`preconnect`, `dns-prefetch`, `prefetch`) are taken out (`ARCHIVE_ISOLATE`). This does not stop a script or a link from leaving the page or contacting a server, so open archives only if you trust them as much as the page.
 
 ## Commands
 

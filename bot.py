@@ -204,7 +204,7 @@ def _env_bool(name: str, default: bool) -> bool:
     return default
 
 
-# /archive and /previewjs: keep the saved page from loading anything from the internet when it is
+# /archive and /previewjs: keep the saved page from loading its parts from the internet when it is
 # opened, and keep or drop its JavaScript.
 ARCHIVE_ISOLATE = _env_bool("ARCHIVE_ISOLATE", True)
 ARCHIVE_JAVASCRIPT = _env_bool("ARCHIVE_JAVASCRIPT", True)
@@ -3385,6 +3385,85 @@ def compress_monolith_html(filepath: str):
         with contextlib.suppress(OSError):
             os.remove(tmp_path)
 
+# Link types that make a browser contact another server by itself; a Content-Security-Policy does not
+# stop them.
+_CONNECTION_HINTS = (b"preconnect", b"dns-prefetch", b"prefetch", b"prerender")
+_MAX_FRAME_DEPTH = 6
+# Tags and attributes as monolith writes them (it puts each frame into a data: URL or srcdoc).
+_LINK_TAG = re.compile(rb"""<link(?=[\s/>])(?:[^<>"']+|"[^"]*"|'[^']*')*+>""", re.IGNORECASE)
+_TAG_ATTRIBUTE = re.compile(rb"""([^\s"'<>/=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'<>]+))?""")
+_FRAME_URL = re.compile(rb"""(?<![\w-])(src|data)\s*=\s*"data:text/html([^",]*),([^"]*)\"""", re.IGNORECASE)
+_FRAME_SRCDOC = re.compile(rb"""(?<![\w-])srcdoc\s*=\s*"([^"]*)\"""", re.IGNORECASE)
+
+
+def _unescape_attribute(value: bytes) -> bytes:
+    for entity, char in ((b"&quot;", b'"'), (b"&lt;", b"<"), (b"&gt;", b">"), (b"&nbsp;", b"\xc2\xa0"), (b"&amp;", b"&")):
+        value = value.replace(entity, char)
+    return value
+
+
+def _link_without_hints(match) -> bytes:
+    """The <link> tag with the connection hints taken out of its rel; the tag itself stays."""
+    tag = match[0]
+    for attribute in _TAG_ATTRIBUTE.finditer(tag, len(b"<link")):
+        value = attribute[2]
+        if attribute[1].lower() != b"rel" or value is None:
+            continue
+        quote = value[:1] if value[:1] in (b'"', b"'") else b""
+        words = _unescape_attribute(value[1:-1] if quote else value).replace(b'"', b"").replace(b"'", b"").split()
+        kept = [w for w in words if w.lower() not in _CONNECTION_HINTS]
+        if len(kept) == len(words):
+            break
+        new = quote + b" ".join(kept) + quote if quote else b" ".join(kept) or b"none"
+        return tag[:attribute.start(2)] + new + tag[attribute.end(2):]
+    return tag
+
+
+def _without_connection_hints(page: bytes, depth: int = 0) -> bytes:
+    """A monolith page and the frames inside it, without connection hints. Other bytes stay as they are."""
+    def frame_url(match):
+        attribute, header, body = match[1], match[2], _unescape_attribute(match[3])
+        if depth >= _MAX_FRAME_DEPTH:
+            return attribute + b'="data:,"'
+        encoded = header.lower().endswith(b";base64")
+        try:
+            inner = base64.b64decode(body) if encoded else urllib.parse.unquote_to_bytes(body)
+        except ValueError:
+            return attribute + b'="data:,"'
+        cleaned = _without_connection_hints(inner, depth + 1)
+        if cleaned == inner:
+            return match[0]
+        if encoded:
+            header = header[:-len(b";base64")]
+        return attribute + b'="data:text/html' + header + b";base64," + base64.b64encode(cleaned) + b'"'
+
+    def srcdoc(match):
+        if depth >= _MAX_FRAME_DEPTH:
+            return b'srcdoc=""'
+        inner = _unescape_attribute(match[1])
+        cleaned = _without_connection_hints(inner, depth + 1)
+        if cleaned == inner:
+            return match[0]
+        return b'srcdoc="' + cleaned.replace(b"&", b"&amp;").replace(b'"', b"&quot;") + b'"'
+
+    page = _FRAME_SRCDOC.sub(srcdoc, page)
+    page = _FRAME_URL.sub(frame_url, page)
+    return _LINK_TAG.sub(_link_without_hints, page)
+
+
+def drop_connection_hints(filepath: str):
+    """Rewrite a monolith output file without connection hints."""
+    try:
+        with open(filepath, "rb") as f:
+            content = f.read()
+        cleaned = _without_connection_hints(content)
+        if cleaned != content:
+            with open(filepath, "wb") as f:
+                f.write(cleaned)
+    except Exception as e:
+        logger.error(f"Error post-processing monolith file {filepath}: {e}")
+
+
 def _is_anubis_blocked(filepath: str) -> bool:
 
     """Check if the downloaded page is an Anubis challenge/block page."""
@@ -5871,6 +5950,9 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
             _send(bot, accid, chat_id, f"❌ Failed to generate web preview/archive.\nReason: The generated page size ({size_str}) exceeds the maximum delivery limit of 50 MB.")
             shutil.rmtree(tmpdir, ignore_errors=True)
             return
+
+        if ARCHIVE_ISOLATE:
+            drop_connection_hints(output_path)
 
         # Post-compress monolith inlined images to shrink the size!
         compress_monolith_html(output_path)

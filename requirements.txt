@@ -34,18 +34,18 @@ deltabot-cli==8.1.2 \
     # via
     #   -c /Users/gluek/scratch/dcbots-audit-2026-12-23/fix2-work/de2-freeze.txt
     #   -r requirements.in
-deltachat-rpc-server==2.71.0 \
-    --hash=sha256:2bf862be19b303e29497c8a8e1780c430b54492200a75eacd9c631c92bdab577 \
-    --hash=sha256:3bf98f6dfb7aed1e768f01c4261b81a10db4f49d1e175b91029cca2e4d5255bb \
-    --hash=sha256:592175e92807088057d03f180e9634dd48582ea4524542524fc69ec6ae43997b \
-    --hash=sha256:6b54d079c4ca74d1c379d167762385544f0027de1d0665edd24c181fb8b72b56 \
-    --hash=sha256:71c13f74d3c87958ddbad493d4ded3bd49c85b1b7c372ccedf15e9361348f8f9 \
-    --hash=sha256:86eb3dcb840599237334d2eeabe574bdd950c0980c14c42b1020ab19feb6035b \
-    --hash=sha256:942c93cfa9d651800c91f4e13c34f93bf48011771f1474a0c0918b4e53e9106e \
-    --hash=sha256:94916d53ebd6fb53f8cff45a1f511ad75cf7fde2500f37b9cea9061cac0a623e \
-    --hash=sha256:b7f938c00ff6920513d8e2eb60f74eb423b3a3e4eb55351f2d092e99afe5c6b4 \
-    --hash=sha256:d5e3d06ffe3314abeacd41f63ef6a340016b4e3954fca86548d1bb5ea4306716 \
-    --hash=sha256:daf37f230bba6d964b370c4afe7545b04734c0ba5e7ac70e490b54fcc6faf681
+deltachat-rpc-server==2.73.0 \
+    --hash=sha256:074ffacf810e2eb2e9b666ee03fb34d5b3a2da4695c0ab1df2a4a245bb52742e \
+    --hash=sha256:2e1b1bef9b9d502d8df1d5bf2d14c8120b48fc124a7b94fe723ad789b18b64ef \
+    --hash=sha256:3694e296a556a2b1aed1353f54633f1556bea6c6cf81f170264a0220d95a3560 \
+    --hash=sha256:7b6034a768a34ee163aeac6012d4a23dfb4d5baf380fbbbcb06ad33e6e231503 \
+    --hash=sha256:a4f9cccf6cfbe9f4497f7440d014cfb970363af4fe17bf7a9cf120325cccd05c \
+    --hash=sha256:bf6b7408a55cb0fe2e80e8c4134a5cab4dfc758c4ce60579b14348561a4c29ec \
+    --hash=sha256:c48bd3c24c29ce0a437c8a06e42e56c81f78414ec710d959f5f9e61f9948d117 \
+    --hash=sha256:c5c8901399fc5524ff80c1f091a5b272def77320a45e6d70b28eef3b891fcbb7 \
+    --hash=sha256:cc90ed554983a615f84b8539e2f52ee562893b39786ffe17e659115501aafb93 \
+    --hash=sha256:d53ff715253ebd3330719b3183dddfd0abac1a0f70929a96b20f2aad7b0b6083 \
+    --hash=sha256:e762113418fee41ef3cdd4ed46835e502be49597e82cfc57d7182464fc5de20a
     # via
     #   -c /Users/gluek/scratch/dcbots-audit-2026-12-23/fix2-work/de2-freeze.txt
     #   -r requirements.in

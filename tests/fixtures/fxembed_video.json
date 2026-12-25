@@ -1,0 +1,140 @@
+{
+ "code": 200,
+ "status": {
+  "type": "status",
+  "url": "https://x.com/SpaceX/status/1845442658397049011",
+  "id": "1845442658397049011",
+  "text": "Mechazilla has caught the Super Heavy booster!",
+  "raw_text": {
+   "text": "Mechazilla has caught the Super Heavy booster! https://t.co/6R5YatSVJX",
+   "display_text_range": [
+    0,
+    46
+   ],
+   "facets": [
+    {
+     "type": "media",
+     "indices": [
+      47,
+      70
+     ],
+     "id": "1845442585206325256",
+     "display": "pic.x.com/6R5YatSVJX",
+     "original": "https://t.co/6R5YatSVJX",
+     "replacement": "https://x.com/SpaceX/status/1845442658397049011/video/1"
+    }
+   ]
+  },
+  "author": {
+   "screen_name": "SpaceX",
+   "name": "SpaceX",
+   "id": "34743251",
+   "url": "https://x.com/SpaceX",
+   "type": "profile"
+  },
+  "replies": 11152,
+  "reposts": 59763,
+  "likes": 243621,
+  "bookmarks": 19744,
+  "quotes": 27458,
+  "embed_card": "player",
+  "created_at": "Sun Oct 13 12:33:11 +0000 2024",
+  "created_timestamp": 1728822791,
+  "possibly_sensitive": false,
+  "views": 45673123,
+  "is_note_tweet": false,
+  "community_note": null,
+  "lang": "en",
+  "replying_to": null,
+  "media": {
+   "all": [
+    {
+     "id": "1845442585206325256",
+     "url": "https://video.twimg.com/amplify_video/1845442585206325256/vid/avc1/1920x1080/ctJZ5E010BlbFEIk.mp4?tag=16",
+     "thumbnail_url": "https://pbs.twimg.com/amplify_video_thumb/1845442585206325256/img/aKpvzYSImQ6_9niU.jpg",
+     "duration": 59.21,
+     "width": 1920,
+     "height": 1080,
+     "format": "video/mp4",
+     "type": "video",
+     "formats": [
+      {
+       "url": "https://video.twimg.com/amplify_video/1845442585206325256/pl/7dI3GndgbOHeEwVD.m3u8?tag=16&v=8cf",
+       "container": "m3u8"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/1845442585206325256/vid/avc1/480x270/eflJfIsyVA5_5y1F.mp4?tag=16",
+       "bitrate": 288000,
+       "container": "mp4",
+       "codec": "h264"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/1845442585206325256/vid/avc1/640x360/6I7DJjMFjh1YpTfT.mp4?tag=16",
+       "bitrate": 832000,
+       "container": "mp4",
+       "codec": "h264"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/1845442585206325256/vid/avc1/1280x720/ON7s7mhfkoVZdZ_C.mp4?tag=16",
+       "bitrate": 2176000,
+       "container": "mp4",
+       "codec": "h264"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/1845442585206325256/vid/avc1/1920x1080/ctJZ5E010BlbFEIk.mp4?tag=16",
+       "bitrate": 10368000,
+       "container": "mp4",
+       "codec": "h264"
+      }
+     ],
+     "publisher": null
+    }
+   ],
+   "videos": [
+    {
+     "id": "1845442585206325256",
+     "url": "https://video.twimg.com/amplify_video/1845442585206325256/vid/avc1/1920x1080/ctJZ5E010BlbFEIk.mp4?tag=16",
+     "thumbnail_url": "https://pbs.twimg.com/amplify_video_thumb/1845442585206325256/img/aKpvzYSImQ6_9niU.jpg",
+     "duration": 59.21,
+     "width": 1920,
+     "height": 1080,
+     "format": "video/mp4",
+     "type": "video",
+     "formats": [
+      {
+       "url": "https://video.twimg.com/amplify_video/1845442585206325256/pl/7dI3GndgbOHeEwVD.m3u8?tag=16&v=8cf",
+       "container": "m3u8"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/1845442585206325256/vid/avc1/480x270/eflJfIsyVA5_5y1F.mp4?tag=16",
+       "bitrate": 288000,
+       "container": "mp4",
+       "codec": "h264"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/1845442585206325256/vid/avc1/640x360/6I7DJjMFjh1YpTfT.mp4?tag=16",
+       "bitrate": 832000,
+       "container": "mp4",
+       "codec": "h264"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/1845442585206325256/vid/avc1/1280x720/ON7s7mhfkoVZdZ_C.mp4?tag=16",
+       "bitrate": 2176000,
+       "container": "mp4",
+       "codec": "h264"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/1845442585206325256/vid/avc1/1920x1080/ctJZ5E010BlbFEIk.mp4?tag=16",
+       "bitrate": 10368000,
+       "container": "mp4",
+       "codec": "h264"
+      }
+     ],
+     "publisher": null
+    }
+   ]
+  },
+  "provider": "twitter",
+  "reposted_by": null
+ }
+}

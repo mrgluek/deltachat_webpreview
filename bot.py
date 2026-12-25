@@ -1,6 +1,7 @@
 import asyncio
 import collections
 from datetime import datetime, timezone
+import http.client
 import json
 import logging
 import os
@@ -518,14 +519,15 @@ def _url_origin(url: str) -> tuple[str, int] | None:
 
 
 # X/Twitter posts are read through the FxEmbed API (https://github.com/FxEmbed/FxEmbed): the public one,
-# or an own instance named in FXEMBED_API_URL. Empty or "off" disables it.
+# or an own instance named in FXEMBED_API_URL. Empty or one of _SETTING_OFF disables it.
 FXEMBED_PUBLIC_API = "https://api.fxtwitter.com"
+_SETTING_OFF = ("", "off", "false", "0", "no", "none", "disabled")
 
 
 def _parse_fxembed_url(raw: str | None) -> str:
     """Base URL of the FxEmbed API from the setting (None = not set), "" for disabled or unusable."""
     value = (FXEMBED_PUBLIC_API if raw is None else raw).strip()
-    if value.lower() in ("", "off"):
+    if value.lower() in _SETTING_OFF:
         return ""
     base = _instance_base_url(value)
     if not netsafe.url_host(base):
@@ -630,6 +632,10 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     Rejects redirects to private, loopback, or internal networks.
     """
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            fp.close()  # its body is not used: urllib would read all of it before following
+        if getattr(req, "no_redirect", False) is True:
+            return None  # the request fails with this status
         target_url = urllib.parse.urljoin(req.full_url, newurl)
         if _is_internal_or_invalid_url(target_url):
             logger.warning(f"Blocked redirect to internal/invalid URL: {target_url}")
@@ -664,12 +670,14 @@ def _check_proxied_target(url: str):
 def _copy_req(req_or_url):
     """Create a fresh Request copy without any attached proxy tunneling state."""
     if isinstance(req_or_url, urllib.request.Request):
-        return urllib.request.Request(
+        copy = urllib.request.Request(
             req_or_url.full_url,
             data=req_or_url.data,
             # the request's own headers only: proxy settings belong to the opener that adds them
             headers={k: v for k, v in req_or_url.header_items() if not k.lower().startswith("proxy-")}
         )
+        copy.no_redirect = getattr(req_or_url, "no_redirect", False)
+        return copy
     return req_or_url
 
 def _urlopen(req_or_url, timeout=None):
@@ -2233,7 +2241,7 @@ def _format_preview_caption(title: str, url: str, mode: str, chat_id: int, jina_
 
         if article_text and article_text.strip():
             lang = database.get_chat_lang(chat_id)
-            url_key = database.get_or_create_url_hash(url)
+            url_key = None if _x_api_unavailable() else database.get_or_create_url_hash(url)
             try:
                 tldr = _summarize_text_with_gemini(article_text, title=clean_title, target_lang=lang, short_paragraph=True, url_key=url_key)
             except AIBudgetExceeded:
@@ -4400,8 +4408,9 @@ def _jina_gave_up() -> bool:
 
 
 def _cache_og(urlhash, *args):
-    """add_cached_og, except when Jina was skipped for lack of a slot: the next attempt must really try."""
-    if _jina_gave_up():
+    """add_cached_og, except when Jina was skipped for lack of a slot or the FxEmbed API could not be
+    reached: the next attempt must really try."""
+    if _jina_gave_up() or _x_api_unavailable():
         return
     database.add_cached_og(urlhash, *args)
 
@@ -5050,26 +5059,50 @@ def _render_map_image(spec: str, urlhash: str) -> str | None:
         return None
 
 
+def _x_api_unavailable() -> bool:
+    """True if this job's FxEmbed request failed in a way that may pass (network, 429, 5xx): what was
+    made without the post is then not cached."""
+    return bool(getattr(_job_ctx, "x_api_unavailable", False))
+
+
 def _fetch_x_post(url: str) -> tuple[str, str | None, str] | None:
     """(title, picture URL, cached text) of an X post from the FxEmbed API, one request. None for any
-    other link and whenever the API gives no post: the link is then handled like any other page."""
+    other link and whenever the API gives no post: the link is then handled like any other page.
+    The request follows no redirect and has FXEMBED_TIMEOUT seconds in all."""
     post_id = _x_post_id(url)
     if not post_id:
         return None
+    unavailable = False
     try:
         req = urllib.request.Request(f"{FXEMBED_API_URL}/2/status/{post_id}",
                                      headers={"User-Agent": NON_MOZILLA_USER_AGENT, "Accept": "application/json"})
-        with _fxembed_access(), netsafe.limits(header=FXEMBED_TIMEOUT, total=FXEMBED_TIMEOUT + 5):
-            deadline = _deadline(FXEMBED_TIMEOUT)
-            with _urlopen(req, timeout=8) as response:
-                data = json.loads(_read_body(response, MAX_FXEMBED_BYTES, deadline))
+        req.no_redirect = True
+        deadline = _deadline(FXEMBED_TIMEOUT)
+        with _fxembed_access(), netsafe.limits(header=FXEMBED_TIMEOUT, total=FXEMBED_TIMEOUT):
+            with _urlopen(req, timeout=FXEMBED_TIMEOUT) as response:
+                body = _read_body(response, MAX_FXEMBED_BYTES, deadline)
+        if time.monotonic() >= deadline:  # also a body cut short by the socket limit
+            raise netsafe.DeadlineExceeded("the answer took too long")
+        data = json.loads(body)
         post = xposts.post_card(data)
-        if not post:
-            logger.info(f"FxEmbed API returned no post for {redact_url(url)}")
-        return post
-    except Exception as e:
+        if post:
+            return post
+        code = data.get("code") if isinstance(data, dict) else None
+        unavailable = isinstance(code, int) and (code == 429 or code >= 500)
+        logger.info(f"FxEmbed API returned no post for {redact_url(url)}")
+    except urllib.error.HTTPError as e:
+        unavailable = e.code == 429 or e.code >= 500
+        hint = " (redirects are not followed: set FXEMBED_API_URL to the final address)" if 300 <= e.code < 400 else ""
+        logger.warning(f"FxEmbed API request for {redact_url(url)} failed: HTTP {e.code}{hint}")
+    except netsafe.ResponseTooLarge as e:
+        logger.warning(f"FxEmbed API answer for {redact_url(url)} refused: {e}")
+    except (OSError, http.client.HTTPException) as e:
+        unavailable = True
         logger.warning(f"FxEmbed API request for {redact_url(url)} failed: {redact_text(e)}")
-        return None
+    except Exception as e:  # an answer that is not the expected JSON
+        logger.warning(f"FxEmbed API answer for {redact_url(url)} not understood: {redact_text(e)}")
+    _job_ctx.x_api_unavailable = unavailable
+    return None
 
 
 def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, str | None]:
@@ -5078,6 +5111,7 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
     Returns (title, og_image_url, is_invidious, warning, jina_markdown).
     """
     _job_ctx.jina_gave_up = False
+    _job_ctx.x_api_unavailable = False
     jina_markdown = None
 
     # --- Telegram posts: use oEmbed API directly -------------------------
@@ -5365,6 +5399,18 @@ def _download_cached_image(image_url: str, urlhash: str) -> str | None:
         return _fetch_and_cache_image(image_url, urlhash)
 
 
+def _download_card_image(image_url: str | None, urlhash: str, cached_text: str | None) -> str | None:
+    """The card picture, cached. If the collage of an X post's photos cannot be had, its first photo."""
+    if not image_url:
+        return None
+    path = _download_cached_image(image_url, urlhash)
+    post = xposts.split_cached(cached_text)
+    # the collage is the one card picture that is not among the pictures of the post
+    if not path and post and post[1] and image_url not in post[1]:
+        path = _download_cached_image(post[1][0], urlhash)
+    return path
+
+
 def _fetch_and_cache_image(image_url: str, urlhash: str) -> str | None:
     """
     Downloads an image URL and saves it in the persistent cache directory.
@@ -5622,9 +5668,7 @@ def _do_group_link_preview(bot, accid, chat_id, from_id, url: str):
         )
         
         # 6. Download image if exists, saving to persistent cache folder
-        img_cache_path = None
-        if image_url:
-            img_cache_path = _download_cached_image(image_url, urlhash)
+        img_cache_path = _download_card_image(image_url, urlhash, jina_markdown)
             
         # 7. Add to SQLite cache
         _cache_og(urlhash, title, img_cache_path, warning, jina_markdown)
@@ -5888,7 +5932,7 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
             _cache_og(urlhash, "__FAILED_BLOCK__", og_image)
             cached_og = {"title": "__FAILED_BLOCK__", "image_path": og_image, "warning": None, "jina_markdown": None}
         else:
-            img_cache_path = _download_cached_image(og_image, urlhash) if og_image else None
+            img_cache_path = _download_card_image(og_image, urlhash, jina_markdown)
             _cache_og(urlhash, og_title, img_cache_path, warning, jina_markdown)
             cached_og = {"title": og_title, "image_path": img_cache_path, "warning": warning, "jina_markdown": jina_markdown}
 
@@ -6065,7 +6109,8 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
         filesize = os.path.getsize(cache_path)
         
         # Cache preview in database
-        database.add_cached_preview(cache_key, cache_path, title, filesize)
+        if mode == "archive" or not _x_api_unavailable():  # an archive does not depend on the API
+            database.add_cached_preview(cache_key, cache_path, title, filesize)
         
         # 6. Format caption
         jina_md = cached_og.get("jina_markdown") if cached_og else None
@@ -6900,7 +6945,7 @@ def _do_tldr(bot, accid, chat_id, req_msg_id, from_id, url: str):
             return
             
         lang = database.get_chat_lang(chat_id)
-        url_key = database.get_or_create_url_hash(url)
+        url_key = None if _x_api_unavailable() else database.get_or_create_url_hash(url)
         summary = _summarize_text_with_gemini(jina_markdown, title=title, target_lang=lang, short_paragraph=False, url_key=url_key)
         
         if not summary:

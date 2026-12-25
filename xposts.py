@@ -111,17 +111,16 @@ def _body(status: dict, limit: int) -> str:
 
 
 def _media(status: dict) -> tuple[list[str], list[str], str | None]:
-    """(note lines, reader page pictures, card picture) of one post."""
+    """(note lines, reader page pictures with the photos first, card picture) of one post."""
     media = _dict(status.get("media"))
     items = [_dict(m) for m in _list(media.get("all"))[:MAX_PHOTOS]]
-    notes, pictures, photos, previews = [], [], [], []
+    notes, photos, previews = [], [], []
     for item in items:
         kind = item.get("type")
         if kind == "photo":
             url = _picture_url(item.get("url"))
             if url:
                 photos.append(url)
-                pictures.append(url)
         elif kind in ("video", "gif"):
             seconds = _number(item.get("duration"), 1e6)
             if kind == "gif":
@@ -134,16 +133,13 @@ def _media(status: dict) -> tuple[list[str], list[str], str | None]:
             url = _picture_url(item.get("thumbnail_url"))
             if url:
                 previews.append(url)
-                pictures.append(url)
     if len(photos) > 1:
         notes.insert(0, f"🖼 {len(photos)} photos")
     cover = _picture_url(_dict(_dict(_dict(status.get("article")).get("cover_media")).get("media_info")).get("original_img_url"))
-    if cover:
-        pictures.append(cover)
     # Several photos: the service's ready-made collage shows all of them in the one picture of a card
     collage = _picture_url(_dict(_dict(media.get("mosaic")).get("formats")).get("jpeg")) if len(photos) > 1 else None
     card = collage or next(iter(photos + previews), None) or cover
-    return notes, pictures, card
+    return notes, photos + previews + ([cover] if cover else []), card
 
 
 def _poll(status: dict) -> str:

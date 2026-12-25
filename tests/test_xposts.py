@@ -1,14 +1,18 @@
 """X/Twitter posts through the FxEmbed API. tests/fixtures/fxembed_*.json are real answers of
 api.fxtwitter.com for public posts (author profiles cut to the fields used)."""
-import copy
+import hashlib
+import http.client
 import http.server
 import io
 import json
 import os
+import re
 import socket
 import threading
+import time
 import unittest
 import urllib.error
+import urllib.request
 from unittest.mock import patch
 
 import netsafe
@@ -187,6 +191,45 @@ class Cards(unittest.TestCase):
         self.assertIsNone(picture)
         self.assertEqual(xposts.split_cached(cached)[1], [])
 
+    def test_every_text_is_cut_to_its_limit(self):
+        data = fixture("poll")
+        status = data["status"]
+        status["author"] = {"name": "n" * 500, "screen_name": "h"}
+        status["text"] = "t" * 9000
+        status["poll"] = {"choices": [{"label": "c" * 500}] * 9, "time_left_en": "l" * 500}
+        status["article"] = {"title": "a" * 500, "preview_text": "p" * 2000}
+        status["quote"] = {"type": "status", "author": {}, "text": "q" * 9000}
+        title, _, cached = xposts.post_card(data)
+        body = xposts.split_cached(cached)[0]
+        for letter, limit in (("n", 80), ("t", 4000), ("c", 80), ("l", 40), ("a", 200), ("p", 500), ("q", 1000)):
+            longest = max(len(run) for run in re.findall(f"{letter}+…", body))
+            self.assertEqual(longest, limit, letter)  # limit - 1 letters and the ellipsis
+        self.assertEqual(body.count("• "), 4)
+        self.assertLessEqual(len(title), 80 + len(" (@h) on X: ") + 120)
+        # only the start of an oversized value is looked at
+        self.assertEqual(xposts._text(" " * 8000 + "x", 4000), "")
+
+    def test_picture_limits(self):
+        def photos(prefix, count):
+            return {"all": [{"type": "photo", "url": f"https://pbs.twimg.com/{prefix}{i}.jpg"} for i in range(count)]}
+
+        data = fixture("poll")
+        data["status"]["media"] = photos("own", 10)
+        self.assertEqual(len(xposts.split_cached(xposts.post_card(data)[2])[1]), 4)
+        data["status"]["quote"] = {"type": "status", "author": {}, "media": photos("quoted", 10)}
+        data["status"]["article"] = {"cover_media": {"media_info": {"original_img_url": "https://pbs.twimg.com/c.jpg"}}}
+        pictures = xposts.split_cached(xposts.post_card(data)[2])[1]  # 4 + cover + 4
+        self.assertEqual(len(pictures), 8)
+        self.assertEqual(pictures[-1], "https://pbs.twimg.com/quoted2.jpg")
+        longest = "https://pbs.twimg.com/" + "a" * (2000 - len("https://pbs.twimg.com/"))
+        self.assertEqual(xposts._picture_url(longest), longest)
+        self.assertIsNone(xposts._picture_url(longest + "a"))
+
+    def test_photos_come_before_video_thumbnails(self):
+        data = fixture("video")
+        data["status"]["media"]["all"] += fixture("photos")["status"]["media"]["all"][:2]
+        self.assertIn("GahebgHbEAEevTU", xposts.split_cached(xposts.post_card(data)[2])[1][0])
+
     def test_reader_html_escapes(self):
         out = xposts.reader_html("A <script>alert(1)</script>\n\n![x](https://evil.example/t.png)",
                                  ["https://pbs.twimg.com/a.jpg?a=1&b=2"])
@@ -213,6 +256,8 @@ class Flow(Setup):
         super().setUp()
         self.requests = []
         self.answer = json.dumps(fixture("photos")).encode()
+        self.page = b"<html><head><title>X</title></head></html>"
+        self.broken = ()
 
         def urlopen(req, timeout=None):
             url = req if isinstance(req, str) else req.full_url
@@ -221,9 +266,11 @@ class Flow(Setup):
                 if isinstance(self.answer, Exception):
                     raise self.answer
                 return Response(self.answer, "application/json")
+            if url.startswith(self.broken):
+                raise urllib.error.HTTPError(url, 404, "no", {}, None)
             if url.startswith(("https://pbs.twimg.com/", "https://mosaic.fxtwitter.com/")):
                 return Response(_png(), "image/png")
-            return Response(b"<html><head><title>X</title></head></html>", "text/html; charset=utf-8")
+            return Response(self.page, "text/html; charset=utf-8")
 
         def public(host, port, *a, **k):
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
@@ -299,6 +346,107 @@ class Flow(Setup):
             self.assertEqual((title, image, cached), ("X", None, None))
             self.assertEqual(self.requests[1:], [PHOTOS_URL])
 
+    def test_a_valid_post_over_the_size_cap_is_refused(self):
+        data = fixture("photos")
+        data["pad"] = ""
+        room = bot.MAX_FXEMBED_BYTES - len(json.dumps(data).encode())
+        self.assertEqual(bot.MAX_FXEMBED_BYTES, 1024 * 1024)
+        data["pad"] = "x" * room
+        self.answer = json.dumps(data).encode()
+        self.assertIsNotNone(bot._fetch_x_post(PHOTOS_URL))
+        data["pad"] += "x"
+        self.answer = json.dumps(data).encode()
+        self.assertIsNone(bot._fetch_x_post(PHOTOS_URL))
+        self.assertFalse(bot._x_api_unavailable())
+
+    def test_an_answer_that_arrives_after_the_deadline_is_not_used(self):
+        answer = self.answer
+
+        class Slow(Response):
+            def read(self, *a):
+                time.sleep(0.3)
+                return super().read(*a)
+
+        with patch.object(bot, "FXEMBED_TIMEOUT", 0.2), \
+                patch.object(bot, "_urlopen", return_value=Slow(answer, "application/json")):
+            self.assertIsNone(bot._fetch_x_post(PHOTOS_URL))
+        self.assertTrue(bot._x_api_unavailable())
+
+    def _passing_failures(self):
+        def http_error(code):
+            return urllib.error.HTTPError("u", code, "no", {}, None)
+        return [urllib.error.URLError("down"), TimeoutError(), ConnectionResetError(), http.client.IncompleteRead(b""),
+                netsafe.DeadlineExceeded("slow"), http_error(429), http_error(500), http_error(503),
+                b'{"code": 429}', b'{"code": 500, "status": null}']
+
+    def test_a_passing_failure_is_not_cached(self):
+        good = self.answer
+        for number, answer in enumerate(self._passing_failures()):
+            url = f"https://x.com/a/status/{number}00"
+            self.answer = answer
+            self.requests.clear()
+            bot._do_group_link_preview(self.bot, 1, 5, 100, url)
+            self.assertIn("[X]", self.sent().text, answer)  # the card without the post is still sent
+            self.assertIsNone(database.get_cached_og(database.get_or_create_url_hash(url)), answer)
+            self.answer = good
+            bot._do_group_link_preview(self.bot, 1, 5, 100, url)
+            self.assertIn("Flight 6", self.sent().text, answer)
+            self.assertEqual(len(self.api_calls()), 2, answer)
+
+    def test_a_lasting_failure_is_cached(self):
+        def http_error(code):
+            return urllib.error.HTTPError("u", code, "no", {}, None)
+        for number, answer in enumerate([http_error(404), http_error(401), http_error(302), b"<html>",
+                                         json.dumps(fixture("gone")).encode(), b" " * (bot.MAX_FXEMBED_BYTES + 1)]):
+            url = f"https://x.com/a/status/{number}00"
+            self.answer = answer
+            self.requests.clear()
+            bot._do_group_link_preview(self.bot, 1, 5, 100, url)
+            bot._do_group_link_preview(self.bot, 1, 5, 100, url)
+            self.assertEqual(len(self.api_calls()), 1, answer)
+
+    def test_reader_page_and_summary_without_the_post_are_not_cached(self):
+        self.page = ("<html><head><title>Some page</title></head><body><article>"
+                     + "<p>A paragraph of ordinary page text, long enough to be extracted.</p>" * 10
+                     + "</article></body></html>").encode()
+        url = "https://x.com/a/status/4040"
+        key = f"{hashlib.md5(url.encode()).hexdigest()}_readability"
+        keys = []
+
+        def summarize(*a, url_key=None, **k):
+            keys.append(url_key)
+
+        with patch.object(bot, "_ai_available", return_value=True), \
+                patch.object(bot, "_summarize_text_with_gemini", side_effect=summarize):
+            self.answer = urllib.error.URLError("down")
+            bot._do_preview(self.bot, 1, 5, 9, 100, url, "readability")
+            self.assertTrue(self.sent().file)
+            self.assertIsNone(database.get_cached_preview(key))
+            self.assertIsNone(database.get_cached_og(database.get_or_create_url_hash(url)))
+            bot._do_tldr(self.bot, 1, 5, 9, 100, url)
+            self.assertEqual(keys, [None, None])
+            self.answer = urllib.error.HTTPError("u", 404, "no", {}, None)
+            bot._do_preview(self.bot, 1, 5, 9, 100, url, "readability")
+            self.assertIsNotNone(database.get_cached_preview(key))
+            self.assertIsNotNone(keys[-1])
+
+    def test_the_first_photo_stands_in_for_a_collage_that_fails(self):
+        self.broken = ("https://mosaic.fxtwitter.com/",)
+        bot._do_group_link_preview(self.bot, 1, 5, 100, PHOTOS_URL)
+        self.assertTrue(self.sent().file.endswith(".webp"))
+        self.assertIn("mosaic.fxtwitter.com", self.requests[1])
+        self.assertIn("GahebgHbEAEevTU", self.requests[-1])
+
+        self.requests.clear()
+        url = "https://x.com/a/status/500"
+        bot._do_preview(self.bot, 1, 5, 9, 100, url, "webxdc")
+        self.assertTrue(database.get_cached_og(database.get_or_create_url_hash(url))["image_path"])
+
+        self.broken = ("https://mosaic.fxtwitter.com/", "https://pbs.twimg.com/")
+        bot._do_group_link_preview(self.bot, 1, 5, 100, "https://x.com/a/status/600")
+        self.assertIsNone(self.sent().file)
+        self.assertIn("Flight 6", self.sent().text)
+
     def test_disabled(self):
         with patch.object(bot, "FXEMBED_API_URL", ""):
             bot._do_group_link_preview(self.bot, 1, 5, 100, PHOTOS_URL)
@@ -335,7 +483,9 @@ class Flow(Setup):
 
 class Setting(unittest.TestCase):
     def test_values(self):
-        for raw, url in ((None, "https://api.fxtwitter.com"), ("", ""), ("  ", ""), ("off", ""), ("OFF", ""),
+        for raw in ("", "  ", "off", "OFF", "false", "False", "0", "no", "none", "None", "disabled", " Disabled "):
+            self.assertEqual(bot._parse_fxembed_url(raw), "", raw)
+        for raw, url in ((None, "https://api.fxtwitter.com"),
                          ("https://api.fxtwitter.com/", "https://api.fxtwitter.com"),
                          ("fx.example.org", "https://fx.example.org"),
                          ("fxembed:8787", "http://fxembed:8787"),
@@ -347,29 +497,16 @@ class Setting(unittest.TestCase):
             self.assertFalse(netsafe.is_exempt("api.fxtwitter.com", 443))
 
 
-class OwnInstance(Setup):
-    """A self-hosted FxEmbed on a private address, over real sockets."""
+class LocalServer(Setup):
+    """A server on 127.0.0.1 under the name fx.internal, over real sockets."""
 
-    def setUp(self):
-        super().setUp()
-        requested = self.requested = []
-        test = self
-        self.redirect = None
-
+    def serve(self, handle):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                requested.append(self.path)
-                if test.redirect:
-                    self.send_response(302)
-                    self.send_header("Location", test.redirect)
-                    self.end_headers()
-                    return
-                body = json.dumps(fixture("poll")).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    handle(self)
+                except OSError:  # the bot hung up
+                    pass
 
             def log_message(self, *a):
                 pass
@@ -393,6 +530,33 @@ class OwnInstance(Setup):
             p.start()
             self.addCleanup(p.stop)
 
+
+def answer(handler, status=200, body=b"", headers=()):
+    handler.send_response(status)
+    for name, value in headers:
+        handler.send_header(name, value)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+class OwnInstance(LocalServer):
+    """A self-hosted FxEmbed on a private address."""
+
+    def setUp(self):
+        super().setUp()
+        requested = self.requested = []
+        self.redirect = None
+
+        def handle(handler):
+            requested.append(handler.path)
+            if self.redirect and handler.path.startswith("/2/"):
+                answer(handler, 302, headers=[("Location", self.redirect)])
+            else:
+                answer(handler, body=json.dumps(fixture("poll")).encode())
+
+        self.serve(handle)
+
     def test_the_operator_s_instance_is_reached_directly(self):
         post = bot._fetch_x_post(PHOTOS_URL)
         self.assertIn("Should I step down", post[2])
@@ -406,10 +570,89 @@ class OwnInstance(Setup):
             bot._urlopen(f"{self.base}/2/status/20", timeout=3)
         self.assertEqual(self.requested, [])
 
-    def test_it_cannot_redirect_to_another_private_address(self):
-        self.redirect = f"http://other.internal:{self.port}/secret"
+    def test_the_api_request_follows_no_redirect(self):
+        self.redirect = f"{self.base}/moved"
         self.assertIsNone(bot._fetch_x_post(PHOTOS_URL))
         self.assertEqual(self.requested, ["/2/status/1848831595014459513"])
+        self.assertFalse(bot._x_api_unavailable())
+
+    def test_a_retried_request_follows_none_either(self):
+        request = urllib.request.Request("https://api.fxtwitter.com/2/status/20")
+        request.no_redirect = True
+        self.assertTrue(bot._copy_req(request).no_redirect)
+
+
+class SlowServer(LocalServer):
+    """FXEMBED_TIMEOUT holds however slowly the answer comes."""
+
+    def setUp(self):
+        super().setUp()
+        self.part = "body"
+
+        def handle(handler):
+            head = {"headers": b"HTTP/1.1 200 OK\r\nX-Slow: ",
+                    "body": b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n",
+                    "chunk size": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"}[self.part]
+            handler.wfile.write(head)
+            end = time.monotonic() + 8
+            while time.monotonic() < end:
+                handler.wfile.write(b"0")
+                handler.wfile.flush()
+                time.sleep(0.1)
+
+        self.serve(handle)
+
+    def _elapsed(self, timeout):
+        start = time.monotonic()
+        with patch.object(bot, "FXEMBED_TIMEOUT", timeout):
+            self.assertIsNone(bot._fetch_x_post(PHOTOS_URL))
+        self.assertTrue(bot._x_api_unavailable(), self.part)
+        return time.monotonic() - start
+
+    def test_slow_headers_body_and_chunk_size(self):
+        for self.part in ("headers", "body", "chunk size"):
+            self.assertLess(self._elapsed(1.0), 3.0, self.part)
+
+    def test_one_deadline_for_a_second_attempt(self):
+        """A request that is tried again (a proxy that failed) gets what is left, not a new timeout."""
+        real = bot._urlopen
+
+        def late(req, timeout=None):
+            time.sleep(1.5)
+            return real(req, timeout=timeout)
+
+        with patch.object(bot, "_urlopen", side_effect=late):
+            self.assertLess(self._elapsed(2.0), 3.0)
+
+
+class RedirectResponses(LocalServer):
+    def test_a_redirect_is_followed_without_reading_its_body(self):
+        total = 64 * 1024 * 1024
+        sent = []
+        done = threading.Event()
+
+        def handle(handler):
+            if handler.path != "/start":
+                return answer(handler, body=b"arrived")
+            handler.send_response(302)
+            handler.send_header("Location", "/end")
+            handler.send_header("Content-Length", str(total))
+            handler.end_headers()
+            count = 0
+            try:
+                while count < total:
+                    handler.wfile.write(b"x" * 65536)
+                    count += 65536
+            finally:
+                sent.append(count)
+                done.set()
+
+        self.serve(handle)
+        with netsafe.private_origin("fx.internal", self.port):
+            with bot._urlopen(f"{self.base}/start", timeout=10) as response:
+                self.assertEqual(response.read(100), b"arrived")
+        self.assertTrue(done.wait(15))
+        self.assertLess(sent[0], total // 4)
 
 
 if __name__ == "__main__":

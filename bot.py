@@ -32,6 +32,7 @@ import database
 import dc_fingerprint
 import netsafe
 import transports_view
+import xposts
 from bs4 import BeautifulSoup
 from readability import Document
 from PIL import Image
@@ -72,7 +73,7 @@ CACHE_DIR = os.path.join("data", "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 CACHE_MAX_AGE = 86400  # 24 hours
  
-VERSION = "2.35.0"
+VERSION = "2.36.0"
 STANDARD_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 BOT_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
 NON_MOZILLA_USER_AGENT = "AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15 deltachat-webpreview/1.0"
@@ -516,6 +517,39 @@ def _url_origin(url: str) -> tuple[str, int] | None:
     return host, u.port or (443 if u.scheme.lower() == "https" else 80)
 
 
+# X/Twitter posts are read through the FxEmbed API (https://github.com/FxEmbed/FxEmbed): the public one,
+# or an own instance named in FXEMBED_API_URL. Empty or "off" disables it.
+FXEMBED_PUBLIC_API = "https://api.fxtwitter.com"
+
+
+def _parse_fxembed_url(raw: str | None) -> str:
+    """Base URL of the FxEmbed API from the setting (None = not set), "" for disabled or unusable."""
+    value = (FXEMBED_PUBLIC_API if raw is None else raw).strip()
+    if value.lower() in ("", "off"):
+        return ""
+    base = _instance_base_url(value)
+    if not netsafe.url_host(base):
+        logger.warning("FXEMBED_API_URL is not a usable http(s) address: X posts are handled as ordinary pages")
+        return ""
+    return base
+
+
+FXEMBED_API_URL = _parse_fxembed_url(os.environ.get("FXEMBED_API_URL"))
+
+
+def _fxembed_access():
+    """Allow requests to the operator's own FxEmbed instance, which may be on a private address."""
+    origin = _url_origin(FXEMBED_API_URL)
+    if not origin or origin[0] == "api.fxtwitter.com":
+        return contextlib.nullcontext()
+    return netsafe.private_origin(*origin)
+
+
+def _x_post_id(url: str) -> str | None:
+    """The post ID if url is an X post the bot reads through FxEmbed."""
+    return xposts.post_id(url) if FXEMBED_API_URL else None
+
+
 def _og_instance_origin() -> tuple[str, int] | None:
     """Host and port of OGINSTAGRAM_HOST when the operator set it (it may be a private container)."""
     if not _OGINSTAGRAM_HOST_EXPLICIT:
@@ -733,6 +767,8 @@ MAX_HTML_BYTES = 2 * 1024 * 1024        # pages for reader mode, /tldr, /ai, cap
 MAX_IMAGE_BYTES = 10 * 1024 * 1024      # one image
 MAX_API_BYTES = 4 * 1024 * 1024         # JSON answers of Gemini, KaraKeep, Wayback, ...
 MAX_PROBE_BYTES = 512 * 1024            # OG / metadata probes (head of a page)
+MAX_FXEMBED_BYTES = 1024 * 1024         # one post from the FxEmbed API
+FXEMBED_TIMEOUT = 10.0                  # seconds for it, connect to last byte
 FETCH_DEADLINE = 20.0                   # seconds for one page or one image, connect to last byte
 DOWNLOAD_DEADLINE = 180.0              # seconds for one /download file
 # Decoded size guard (decompression bombs) and peak memory per image job: one decoded frame is
@@ -5014,6 +5050,28 @@ def _render_map_image(spec: str, urlhash: str) -> str | None:
         return None
 
 
+def _fetch_x_post(url: str) -> tuple[str, str | None, str] | None:
+    """(title, picture URL, cached text) of an X post from the FxEmbed API, one request. None for any
+    other link and whenever the API gives no post: the link is then handled like any other page."""
+    post_id = _x_post_id(url)
+    if not post_id:
+        return None
+    try:
+        req = urllib.request.Request(f"{FXEMBED_API_URL}/2/status/{post_id}",
+                                     headers={"User-Agent": NON_MOZILLA_USER_AGENT, "Accept": "application/json"})
+        with _fxembed_access(), netsafe.limits(header=FXEMBED_TIMEOUT, total=FXEMBED_TIMEOUT + 5):
+            deadline = _deadline(FXEMBED_TIMEOUT)
+            with _urlopen(req, timeout=8) as response:
+                data = json.loads(_read_body(response, MAX_FXEMBED_BYTES, deadline))
+        post = xposts.post_card(data)
+        if not post:
+            logger.info(f"FxEmbed API returned no post for {redact_url(url)}")
+        return post
+    except Exception as e:
+        logger.warning(f"FxEmbed API request for {redact_url(url)} failed: {redact_text(e)}")
+        return None
+
+
 def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, str | None]:
     """
     Fetches the URL and extracts og:title (or fallback title) and og:image URL.
@@ -5032,6 +5090,13 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
                 return tg_title, tg_thumb, False, None, tg_md
     except Exception as _tg_err:
         logger.warning(f"Telegram early-return failed for {url}: {_tg_err}")
+    # ---------------------------------------------------------------------
+
+    # --- X/Twitter posts: FxEmbed API ------------------------------------
+    post = _fetch_x_post(url)
+    if post:
+        title, image_url, cached_text = post
+        return title, image_url, False, None, cached_text
     # ---------------------------------------------------------------------
 
     # --- Instagram posts: use OGInstagram embed proxy --------------------
@@ -5429,6 +5494,14 @@ def _format_group_link_caption(
             parts.append(f"Warning: {warning}")
         return "\n\n".join(parts)
 
+    post = xposts.split_cached(jina_markdown)
+    if post:
+        # the post itself under the original link; the first line of its text is the author
+        author, _, text = post[0].partition("\n")
+        body = text.strip()
+        return _fit_dc_text(f"🌐 [{author}]({url})\n\n", body,
+                            ("\n\n" if body else "") + _format_preview_buttons(bot, accid, from_id, urlhash))
+
     emoji_prefix = "🌐" if _is_telegram_url(url) else ("🤖🌐" if jina_markdown else "🌐")
     buttons = _format_preview_buttons(bot, accid, from_id, urlhash)
     if warning:
@@ -5501,7 +5574,8 @@ def _do_group_link_preview(bot, accid, chat_id, from_id, url: str):
         logger.info(f"OG Cache miss for group preview: {url}. Fetching from network.")
         database.log_cache_event("og", False)
         
-        is_file, filename, size = _detect_and_get_file_info(url)
+        # A post link is never a file, and x.com is not asked about one
+        is_file, filename, size = (False, "", 0) if _x_post_id(url) else _detect_and_get_file_info(url)
         if is_file:
             filename = _caption_text(filename, 120)
             if size > 0:
@@ -5539,7 +5613,7 @@ def _do_group_link_preview(bot, accid, chat_id, from_id, url: str):
             return
         
         # 5. Format caption and compile readability HTML preview if Jina is used
-        if jina_markdown:
+        if jina_markdown and not xposts.split_cached(jina_markdown):
             _save_jina_preview_to_cache(url, urlhash, title, jina_markdown)
             
         caption = _format_group_link_caption(
@@ -5790,7 +5864,7 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
             return
     else:
         # Check if URL is a file URL (network call)
-        is_file, filename, size = _detect_and_get_file_info(url)
+        is_file, filename, size = (False, "", 0) if _x_post_id(url) else _detect_and_get_file_info(url)
         if is_file:
             logger.info(f"URL {url} is detected as a file. Redirecting from preview/archive to download.")
             _do_download(bot, accid, chat_id, req_msg_id, from_id, url)
@@ -5857,8 +5931,10 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
 
     database.log_cache_event("article", False)
     # 0.5 Pre-check URL Content-Length and Content-Type to avoid downloading heavy/binary payloads
-    # Only check if we don't have a fresh cached OG indicating it's a valid webpage
-    if not is_fresh_og:
+    # Only check if we don't have a fresh cached OG indicating it's a valid webpage (or an X post
+    # already read from the API)
+    post = xposts.split_cached(cached_og.get("jina_markdown")) if cached_og else None
+    if not is_fresh_og and not post:
         err_type, val, ctype = _check_url_headers(url)
         if err_type == "SIZE_LIMIT":
             size_str = _format_size(val) if isinstance(val, int) else "unknown size"
@@ -5896,8 +5972,11 @@ def _do_preview(bot, accid, chat_id, req_msg_id, from_id, url: str, mode: str):
                 import base64
                 import datetime
                 
-                cleaned_md = _clean_jina_markdown(cached_jina_markdown, cached_og.get("title"))
-                summary = markdown_to_html(cleaned_md)
+                if post:
+                    summary = xposts.reader_html(*post)
+                else:
+                    cleaned_md = _clean_jina_markdown(cached_jina_markdown, cached_og.get("title"))
+                    summary = markdown_to_html(cleaned_md)
                 soup = BeautifulSoup(summary, BS_PARSER)
                 
                 _inline_soup_images(soup, url)

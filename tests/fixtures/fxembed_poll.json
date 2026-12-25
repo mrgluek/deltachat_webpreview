@@ -1,0 +1,57 @@
+{
+ "code": 200,
+ "status": {
+  "type": "status",
+  "url": "https://x.com/elonmusk/status/1604617643973124097",
+  "id": "1604617643973124097",
+  "text": "Should I step down as head of Twitter? I will abide by the results of this poll.",
+  "raw_text": {
+   "text": "Should I step down as head of Twitter? I will abide by the results of this poll.",
+   "display_text_range": [
+    0,
+    80
+   ],
+   "facets": []
+  },
+  "author": {
+   "screen_name": "elonmusk",
+   "name": "Elon Musk",
+   "id": "44196397",
+   "url": "https://x.com/elonmusk",
+   "type": "profile"
+  },
+  "replies": 339778,
+  "reposts": 206057,
+  "likes": 517772,
+  "bookmarks": 12935,
+  "quotes": 165365,
+  "embed_card": "tweet",
+  "created_at": "Sun Dec 18 23:20:33 +0000 2022",
+  "created_timestamp": 1671405633,
+  "views": 366719904,
+  "is_note_tweet": false,
+  "community_note": null,
+  "lang": "en",
+  "replying_to": null,
+  "media": {},
+  "poll": {
+   "ends_at": "2022-12-19T11:20:32Z",
+   "time_left_en": "Final results",
+   "total_votes": 17502391,
+   "choices": [
+    {
+     "label": "Yes",
+     "count": 10063044,
+     "percentage": 57.5
+    },
+    {
+     "label": "No",
+     "count": 7439347,
+     "percentage": 42.5
+    }
+   ]
+  },
+  "provider": "twitter",
+  "reposted_by": null
+ }
+}

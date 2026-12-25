@@ -25,6 +25,8 @@ services:
     volumes:
       - ./data:/app/data
       - ./webpreview:/home/app/.config/webpreview
+    # FXEMBED_API_URL has no colon before the dash: an empty value in .env stays empty (= disabled),
+    # only an unset one gets the default
     environment:
       - DC_DB_DIR=/app/data
       - DB_PATH=/app/data/webpreview.db
@@ -71,6 +73,7 @@ services:
       - RU_PROXY=${RU_PROXY:-}
       - PROXY_DOMAINS=${PROXY_DOMAINS:-}
       - OGINSTAGRAM_HOST=${OGINSTAGRAM_HOST:-}
+      - FXEMBED_API_URL=${FXEMBED_API_URL-https://api.fxtwitter.com}
       - INSTAGRAM_PROXY_URL=${INSTAGRAM_PROXY_URL:-}
       - DELETE_DEVICE_AFTER=${DELETE_DEVICE_AFTER:-3600}
       - DOWNLOAD_LIMIT=${DOWNLOAD_LIMIT:-65536}

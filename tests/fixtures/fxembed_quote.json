@@ -1,0 +1,165 @@
+{
+ "code": 200,
+ "status": {
+  "type": "status",
+  "url": "https://x.com/carrionkid/status/1902059299591090335",
+  "id": "1902059299591090335",
+  "text": "",
+  "raw_text": {
+   "text": "https://t.co/a3WBT4HExM",
+   "display_text_range": [
+    0,
+    0
+   ],
+   "facets": [
+    {
+     "type": "media",
+     "indices": [
+      0,
+      23
+     ],
+     "id": "1902059279190052864",
+     "display": "pic.x.com/a3WBT4HExM",
+     "original": "https://t.co/a3WBT4HExM",
+     "replacement": "https://x.com/carrionkid/status/1902059299591090335/video/1"
+    }
+   ]
+  },
+  "author": {
+   "screen_name": "carrionkid",
+   "name": "harlow",
+   "id": "1029169938588680193",
+   "url": "https://x.com/carrionkid",
+   "type": "profile"
+  },
+  "replies": 78,
+  "reposts": 5738,
+  "likes": 62304,
+  "bookmarks": 9507,
+  "quotes": 173,
+  "embed_card": "player",
+  "created_at": "Tue Mar 18 18:07:30 +0000 2025",
+  "created_timestamp": 1742321250,
+  "possibly_sensitive": false,
+  "views": 1252591,
+  "is_note_tweet": false,
+  "community_note": null,
+  "lang": null,
+  "replying_to": null,
+  "media": {
+   "all": [
+    {
+     "id": "1902059279190052864",
+     "url": "https://video.twimg.com/ext_tw_video/1902059279190052864/pu/vid/avc1/576x1280/yhSQqEJfEU8wapy2.mp4?tag=12",
+     "thumbnail_url": "https://pbs.twimg.com/ext_tw_video_thumb/1902059279190052864/pu/img/DLoQFXU9gzkHQ2fh.jpg",
+     "duration": 16.394,
+     "width": 576,
+     "height": 1280,
+     "format": "video/mp4",
+     "type": "video",
+     "formats": [
+      {
+       "url": "https://video.twimg.com/ext_tw_video/1902059279190052864/pu/pl/897qARA__rNk63y5.m3u8?tag=12&v=54d",
+       "container": "m3u8"
+      },
+      {
+       "url": "https://video.twimg.com/ext_tw_video/1902059279190052864/pu/vid/avc1/320x710/g78J75WLanKsTSiJ.mp4?tag=12",
+       "bitrate": 632000,
+       "container": "mp4",
+       "codec": "h264"
+      },
+      {
+       "url": "https://video.twimg.com/ext_tw_video/1902059279190052864/pu/vid/avc1/480x1066/U_pJyFAzyajaxcz8.mp4?tag=12",
+       "bitrate": 950000,
+       "container": "mp4",
+       "codec": "h264"
+      },
+      {
+       "url": "https://video.twimg.com/ext_tw_video/1902059279190052864/pu/vid/avc1/576x1280/yhSQqEJfEU8wapy2.mp4?tag=12",
+       "bitrate": 2176000,
+       "container": "mp4",
+       "codec": "h264"
+      }
+     ],
+     "publisher": null
+    }
+   ],
+   "videos": [
+    {
+     "id": "1902059279190052864",
+     "url": "https://video.twimg.com/ext_tw_video/1902059279190052864/pu/vid/avc1/576x1280/yhSQqEJfEU8wapy2.mp4?tag=12",
+     "thumbnail_url": "https://pbs.twimg.com/ext_tw_video_thumb/1902059279190052864/pu/img/DLoQFXU9gzkHQ2fh.jpg",
+     "duration": 16.394,
+     "width": 576,
+     "height": 1280,
+     "format": "video/mp4",
+     "type": "video",
+     "formats": [
+      {
+       "url": "https://video.twimg.com/ext_tw_video/1902059279190052864/pu/pl/897qARA__rNk63y5.m3u8?tag=12&v=54d",
+       "container": "m3u8"
+      },
+      {
+       "url": "https://video.twimg.com/ext_tw_video/1902059279190052864/pu/vid/avc1/320x710/g78J75WLanKsTSiJ.mp4?tag=12",
+       "bitrate": 632000,
+       "container": "mp4",
+       "codec": "h264"
+      },
+      {
+       "url": "https://video.twimg.com/ext_tw_video/1902059279190052864/pu/vid/avc1/480x1066/U_pJyFAzyajaxcz8.mp4?tag=12",
+       "bitrate": 950000,
+       "container": "mp4",
+       "codec": "h264"
+      },
+      {
+       "url": "https://video.twimg.com/ext_tw_video/1902059279190052864/pu/vid/avc1/576x1280/yhSQqEJfEU8wapy2.mp4?tag=12",
+       "bitrate": 2176000,
+       "container": "mp4",
+       "codec": "h264"
+      }
+     ],
+     "publisher": null
+    }
+   ]
+  },
+  "quote": {
+   "type": "status",
+   "url": "https://x.com/itzt3z/status/1900793157786255768",
+   "id": "1900793157786255768",
+   "text": "the funniest tik toks be the ones they dont let you save",
+   "raw_text": {
+    "text": "the funniest tik toks be the ones they dont let you save",
+    "display_text_range": [
+     0,
+     56
+    ],
+    "facets": []
+   },
+   "author": {
+    "screen_name": "itzt3z",
+    "name": "🛸",
+    "id": "1701562717184606208",
+    "url": "https://x.com/itzt3z",
+    "type": "profile"
+   },
+   "replies": 2,
+   "reposts": 2952,
+   "likes": 21438,
+   "bookmarks": 14788,
+   "quotes": 4635,
+   "embed_card": "tweet",
+   "created_at": "Sat Mar 15 06:16:18 +0000 2025",
+   "created_timestamp": 1742019378,
+   "views": 496172491,
+   "is_note_tweet": false,
+   "community_note": null,
+   "lang": "en",
+   "replying_to": null,
+   "media": {},
+   "provider": "twitter",
+   "reposted_by": null
+  },
+  "provider": "twitter",
+  "reposted_by": null
+ }
+}

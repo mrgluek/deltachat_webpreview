@@ -5185,6 +5185,8 @@ def _get_og_preview_data(url: str) -> tuple[str, str | None, bool, str | None, s
             candidate_url = urllib.parse.urljoin(url, candidate_url)
             if _is_valid_image_url(candidate_url):
                 image_url = candidate_url
+                if _is_site_icon(candidate_url, url, html_content):
+                    image_url = _SiteLogoURL(candidate_url)
             
         return title, image_url
 
@@ -5411,6 +5413,119 @@ def _download_card_image(image_url: str | None, urlhash: str, cached_text: str |
     return path
 
 
+# A preview picture that is only the site's logo is drawn small on a wide canvas: clients stretch small
+# pictures to a minimum bubble width, so a smaller file alone would not look smaller.
+LOGO_CANVAS = (640, 260)
+LOGO_SIZE = 220  # longer side of the logo on the canvas
+_ICON_SIZE_SUFFIX = re.compile(r"(?:_\d+)?[-_]\d+x\d+$")  # "logo-180x180", Discourse "hash_2_180x180"
+
+
+class _SiteLogoURL(str):
+    """A picture URL that the page also names as its icon. Only such a picture can be drawn small."""
+
+
+def _is_site_icon(image_url: str, page_url: str, html_content: str) -> bool:
+    """True if a <link rel="...icon..."> of the page is this picture: the same URL, or on the same host
+    the same file name apart from a size suffix. Pixels alone cannot tell a logo from a chart or a
+    studio photo, so this is required as well. No request is made."""
+    import html
+
+    def name(url):
+        parts = urllib.parse.urlsplit(url)
+        stem = _ICON_SIZE_SUFFIX.sub("", parts.path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
+        # a short name or a query says too little about the file behind it
+        return (parts.netloc.lower(), stem) if len(stem) >= 4 and not parts.query else None
+
+    wanted = name(image_url)
+    for tag in re.findall(r"<link\b[^<>]*>", html_content, re.IGNORECASE):
+        if not re.search(r"""\brel\s*=\s*["']?[^"'>]*icon""", tag, re.IGNORECASE):
+            continue
+        href = re.search(r"""\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", tag, re.IGNORECASE)
+        if not href:
+            continue
+        try:
+            icon_url = urllib.parse.urljoin(page_url, html.unescape(next(g for g in href.groups() if g is not None).strip()))
+            if icon_url == image_url or (wanted and name(icon_url) == wanted):
+                return True
+        except ValueError:  # not a URL
+            continue
+    return False
+
+
+def _logo_background(img) -> tuple[int, int, int] | None:
+    """The canvas colour if this RGBA picture is a flat graphic, else None (when unsure, None).
+
+    Measured on a 128x128 copy of a near-square picture: the border is either transparent or one
+    colour, and a few exact colours make up the foreground (photos and gradients do not).
+    """
+    n = 128
+    small = img.resize((n, n), Image.Resampling.BOX)
+    pixels = list(zip(*[iter(small.tobytes())] * 4))  # RGBA tuples
+
+    def near(p, q, limit):
+        return abs(p[0] - q[0]) <= limit and abs(p[1] - q[1]) <= limit and abs(p[2] - q[2]) <= limit
+
+    border = [pixels[y * n + x] for y in range(n) for x in range(n) if min(x, y, n - 1 - x, n - 1 - y) < 2]
+    transparent = sum(p[3] < 16 for p in border) >= 0.95 * len(border)
+    if transparent:
+        foreground = [p for p in pixels if p[3] >= 128]
+    else:
+        base = tuple(sorted(p[c] for p in border)[len(border) // 2] for c in range(3))
+        if sum(p[3] >= 240 and near(p, base, 12) for p in border) < 0.95 * len(border):
+            return None
+        foreground = [p for p in pixels if p[3] >= 128 and not near(p, base, 32)]
+    if not 0.01 * n * n <= len(foreground) <= 0.9 * n * n:
+        return None
+
+    counts = collections.Counter(p[:3] for p in foreground)
+    covered = 0
+    for _ in range(4):
+        if not counts:
+            break
+        anchor = counts.most_common(1)[0][0]
+        for colour in [c for c in counts if near(c, anchor, 10)]:
+            covered += counts.pop(colour)
+    if covered < 0.9 * len(foreground):
+        return None
+
+    if not transparent:
+        return base
+    light = sum(min(p[:3]) > 200 for p in foreground) > 0.6 * len(foreground)
+    return (40, 40, 40) if light else (255, 255, 255)
+
+
+def _shrink_logo(path: str) -> bool:
+    """Redraw the cached WebP preview at `path` small on a wide canvas if it is a flat graphic.
+
+    Runs once per download on a picture of at most 800 px; the rewritten file is the cached verdict.
+    """
+    temp_path = None
+    try:
+        with Image.open(path, formats=("WEBP",)) as source:
+            width, height = source.size  # from the header: no decode unless near-square
+            if getattr(source, "is_animated", False) or not 1 / 1.2 <= width / height <= 1.2:
+                return False
+            img = source.convert("RGBA")
+        background = _logo_background(img)
+        if background is None:
+            return False
+        img.thumbnail((LOGO_SIZE, LOGO_SIZE), Image.Resampling.LANCZOS)  # never enlarges
+        canvas = Image.new("RGBA", LOGO_CANVAS, background + (255,))
+        canvas.alpha_composite(img, ((LOGO_CANVAS[0] - img.width) // 2, (LOGO_CANVAS[1] - img.height) // 2))
+        # a name of its own: two jobs can work on the same link at once
+        handle, temp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+        os.close(handle)
+        canvas.convert("RGB").save(temp_path, format="WEBP", quality=90)
+        os.replace(temp_path, path)
+        return True
+    except Exception as e:  # the preview stays as it was
+        logger.warning(f"Logo check failed for {path}: {e}")
+        return False
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
 def _fetch_and_cache_image(image_url: str, urlhash: str) -> str | None:
     """
     Downloads an image URL and saves it in the persistent cache directory.
@@ -5473,6 +5588,8 @@ def _fetch_and_cache_image(image_url: str, urlhash: str) -> str | None:
         orig_size_str = _format_size(len(response_data))
         comp_size_str = _format_size(os.path.getsize(cached_path))
         logger.info(f"Compressed OG image to WebP (animated={is_anim}): {width}x{height} -> {new_w}x{new_h} ({orig_size_str} -> {comp_size_str})")
+        if not is_anim and isinstance(image_url, _SiteLogoURL) and _shrink_logo(cached_path):
+            logger.info(f"Preview image is a logo, drawn small: {image_url}")
         return cached_path
     except ImageRefused as refused:
         # not stored as it came either: the core would have to decode it

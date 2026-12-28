@@ -5,6 +5,7 @@ import random
 import sys
 import tempfile
 import unittest
+from email.message import Message
 from unittest.mock import MagicMock, patch
 
 _TEST_DB = tempfile.NamedTemporaryFile(suffix=".db", delete=False).name
@@ -13,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot
 import database
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 database.DB_PATH = _TEST_DB
 
@@ -71,16 +72,75 @@ def _qr():
     return img.resize((900, 900), Image.Resampling.NEAREST).convert("RGB")
 
 
+def _grain(img, sd, seed=3):
+    r = random.Random(seed)
+    n = Image.frombytes("L", img.size, bytes(max(0, min(255, int(r.gauss(128, sd)))) for _ in range(img.width * img.height)))
+    return ImageChops.add(img, Image.merge("RGB", (n, n, n)), 1, -128)
+
+
+def _portrait(bg):
+    g = Image.linear_gradient("L").resize((900, 900))
+    light = Image.merge("RGB", [g.point(lambda v: 70 + v * 2 // 3)] * 3)
+    mask = Image.new("L", (900, 900)); d = ImageDraw.Draw(mask)
+    d.ellipse([300, 140, 600, 520], fill=255); d.ellipse([180, 480, 720, 860], fill=255)
+    img = Image.composite(light, Image.new("RGB", (900, 900), (bg,) * 3), mask.filter(ImageFilter.GaussianBlur(3)))
+    return _grain(img, 5)
+
+
+def _screenshot():
+    img = Image.new("RGB", (900, 900), (235, 235, 235)); d = ImageDraw.Draw(img)
+    d.rectangle([70, 70, 830, 830], fill=(30, 30, 30))
+    for y in range(140, 800, 110):
+        d.text((100, y), "$ journalctl -u bot --since today", fill=(200, 200, 200), font_size=28)
+    return img
+
+
+def _chart():
+    img = Image.new("RGB", (900, 900), (255, 255, 255)); d = ImageDraw.Draw(img)
+    for i, h in enumerate((300, 520, 420, 650)):
+        d.rectangle([130 + i * 180, 800 - h, 250 + i * 180, 800], fill=(40, 100, 200))
+    d.line([(100, 800), (860, 800)], fill=(0, 0, 0), width=4)
+    return img
+
+
+def _soft_portrait(bg):
+    g = Image.linear_gradient("L").resize((900, 900))
+    light = Image.merge("RGB", [g.point(lambda v: 90 + v // 2)] * 3)
+    mask = Image.new("L", (900, 900)); d = ImageDraw.Draw(mask)
+    d.ellipse([300, 140, 600, 520], fill=255); d.ellipse([180, 480, 720, 860], fill=255)
+    return _grain(Image.composite(light, Image.new("RGB", (900, 900), (bg,) * 3), mask.filter(ImageFilter.GaussianBlur(2))), 2)
+
+
+def _product():
+    img = Image.new("RGB", (900, 900), (255, 255, 255)); d = ImageDraw.Draw(img)
+    d.rounded_rectangle([270, 130, 630, 770], 50, fill=(35, 35, 38))
+    d.rounded_rectangle([295, 180, 605, 710], 20, fill=(62, 64, 70))
+    return _grain(img.filter(ImageFilter.GaussianBlur(2)), 2)
+
+
+# pictures that pass for a flat graphic or nearly so: only the missing site icon keeps them as they are
+REALISTIC = {
+    "grayscale portrait on black": lambda: _portrait(0),
+    "grayscale portrait on white": lambda: _portrait(255),
+    "soft portrait on black": lambda: _soft_portrait(0),
+    "soft portrait on white": lambda: _soft_portrait(255),
+    "studio product": _product,
+    "framed screenshot": _screenshot,
+    "bar chart": _chart,
+}
+
+
 def _data(img, fmt="PNG", **kw):
     buf = io.BytesIO()
     img.save(buf, fmt, **kw)
     return buf.getvalue()
 
 
-def _response(data):
+def _response(data, content_type="image/png"):
     r = MagicMock()
     r.__enter__.return_value = r
-    r.headers = {"Content-Type": "image/png"}
+    r.headers = Message()
+    r.headers["Content-Type"] = content_type
     body = io.BytesIO(data)
     r.read.side_effect = body.read
     r.read1.side_effect = body.read
@@ -88,7 +148,9 @@ def _response(data):
 
 
 class LogoPreview(unittest.TestCase):
-    def fetch(self, data, url="https://cdn.example.org/a.png"):
+    def fetch(self, data, url="https://cdn.example.org/a.png", icon=True):
+        if icon:
+            url = bot._SiteLogoURL(url)
         with patch.object(bot, "CACHE_DIR", tempfile.mkdtemp()), \
                 patch.object(bot, "_is_valid_image_url", return_value=True), \
                 patch.object(bot, "_urlopen", side_effect=lambda *a, **k: _response(data)) as urlopen:
@@ -116,28 +178,89 @@ class LogoPreview(unittest.TestCase):
                 side = out.crop((0, 0, left - 2, out.height))
                 self.assertTrue(all(hi - lo <= 8 for lo, hi in side.getextrema()))
 
-    def test_other_pictures_keep_their_size(self):
+    def assert_unchanged(self, img, **kw):
+        out = self.fetch(_data(img), **kw)
+        scale = min(1, 800 / max(img.size))
+        self.assertEqual(out.size, (int(img.width * scale), int(img.height * scale)))
+
+    def test_pictures_that_are_not_the_site_icon_keep_their_size(self):
+        for name, make in {**REALISTIC, "logo-like": _logo, "text card": _text_card}.items():
+            with self.subTest(name):
+                self.assert_unchanged(make(), icon=False)
+
+    def test_photos_and_banners_keep_their_size_even_as_the_site_icon(self):
         for name, img in (
-            ("photo", _photo()),
-            ("blurred photo", _photo().filter(ImageFilter.GaussianBlur(12))),
+            ("noise", _photo()),
+            ("blurred noise", _photo().filter(ImageFilter.GaussianBlur(12))),
             ("product photo on white", _product_photo()),
-            ("text card", _text_card()),
-            ("text on colour", _text_card((30, 60, 200), WHITE)),
-            ("line chart", _line_chart()),
-            ("QR code", _qr()),
+            ("soft portrait on black", _soft_portrait(0)),
+            ("soft portrait on white", _soft_portrait(255)),
+            ("grayscale portrait on white", _portrait(255)),
             ("banner", _logo("RGB", WHITE, size=(1200, 630))),
             ("blank", Image.new("RGB", (900, 900), WHITE)),
         ):
             with self.subTest(name):
-                out = self.fetch(_data(img))
-                scale = min(1, 800 / max(img.size))
-                self.assertEqual(out.size, (int(img.width * scale), int(img.height * scale)))
+                self.assert_unchanged(img)
 
-    def test_animation_and_post_pictures_are_left_alone(self):
+    def test_banners_are_not_decoded_again(self):
+        path = os.path.join(tempfile.mkdtemp(), "og_x.webp")
+        _logo("RGB", WHITE, size=(800, 420)).save(path, "WEBP")
+        with patch.object(Image.Image, "convert", side_effect=AssertionError("decoded")):
+            self.assertFalse(bot._shrink_logo(path))
+
+    def test_failed_write_leaves_the_picture_and_no_temp_file(self):
+        folder = tempfile.mkdtemp()
+        path = os.path.join(folder, "og_x.webp")
+        _logo().save(path, "WEBP")
+        with open(path, "rb") as f:
+            before = f.read()
+        with patch.object(bot.os, "replace", side_effect=OSError("disk full")):
+            self.assertFalse(bot._shrink_logo(path))
+        self.assertEqual(os.listdir(folder), ["og_x.webp"])
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_animation_is_left_alone(self):
         gif = _data(_logo("RGB", WHITE), "GIF", save_all=True, append_images=[_app_icon().resize((900, 900))])
         self.assertEqual(self.fetch(gif).size, (800, 800))
-        for url in ("https://pbs.twimg.com/media/a.png", "https://scontent.cdninstagram.com/a.png"):
-            self.assertEqual(self.fetch(_data(_logo()), url).size, (800, 800))
+
+
+class SiteIcon(unittest.TestCase):
+    PAGE = "https://forum.example.org/t/1"
+    IMAGE = "https://cdn.example.org/original/1X/b8676421.png"
+
+    def check(self, links, image=IMAGE):
+        return bot._is_site_icon(image, self.PAGE, f"<head>{links}</head>")
+
+    def test_matches(self):
+        for link in (
+            f'<link rel="icon" href="{self.IMAGE}">',
+            '<link rel="apple-touch-icon" type="image/png" href="https://cdn.example.org/optimized/1X/b8676421_2_180x180.png">',
+            "<link href='//cdn.example.org/b8676421-32x32.png' rel='shortcut icon'>",
+        ):
+            with self.subTest(link):
+                self.assertTrue(self.check(link))
+
+    def test_does_not_match(self):
+        for link in (
+            "",
+            '<link rel="icon" href="/favicon.ico">',
+            '<link rel="preload" href="https://cdn.example.org/original/1X/b8676421.png">',
+            '<link rel="icon" href="https://other.example.org/b8676421_180x180.png">',
+            '<link rel="icon" href="https://cdn.example.org/b8676421.png?id=2">',
+            '<link rel="icon" href="http://[broken">',
+        ):
+            with self.subTest(link):
+                self.assertFalse(self.check(link))
+
+    def test_page_parse_marks_the_picture_and_fetches_the_page_once(self):
+        page = (f'<meta property="og:title" content="T"><meta property="og:image" content="{self.IMAGE}">'
+                f'<link rel="apple-touch-icon" href="{self.IMAGE}">').encode()
+        with patch.object(bot, "_urlopen", side_effect=lambda *a, **k: _response(page, "text/html")) as urlopen, \
+                patch.object(bot, "_is_valid_image_url", return_value=True):
+            image = bot._get_og_preview_data(self.PAGE)[1]
+        self.assertIsInstance(image, bot._SiteLogoURL)
+        self.assertEqual(urlopen.call_count, 1)
 
 
 if __name__ == "__main__":

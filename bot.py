@@ -5411,6 +5411,105 @@ def _download_card_image(image_url: str | None, urlhash: str, cached_text: str |
     return path
 
 
+# A preview picture that is only a site logo is drawn small on a wide canvas: clients stretch small
+# pictures to a minimum bubble width, so a smaller file alone would not look smaller.
+LOGO_CANVAS = (640, 260)
+LOGO_SIZE = 220  # longer side of the logo on the canvas
+# Pictures from these hosts are the content of a post, not a site logo
+_POST_PICTURE_HOSTS = ("twimg.com", "fxtwimg.com", "fxtwitter.com", "cdninstagram.com", "fbcdn.net",
+                       "telesco.pe", "cdn-telegram.org")
+
+
+def _is_post_picture(image_url: str) -> bool:
+    host = netsafe.url_host(image_url) or ""
+    return any(host == h or host.endswith("." + h) for h in _POST_PICTURE_HOSTS) or _is_instagram_url(image_url)
+
+
+def _logo_background(img) -> tuple[int, int, int] | None:
+    """The canvas colour if this RGBA picture is a flat logo, else None (when unsure, None).
+
+    All conditions must hold, measured on a 128x128 copy: near-square; a border that is either
+    transparent or one colour; a foreground of few colours and solid shapes; few sharp edges.
+    Photos fail on colours, screenshots, text cards and line charts on solid shapes or edges.
+    """
+    from PIL import Image, ImageChops, ImageFilter
+
+    width, height = img.size
+    if not 1 / 1.2 <= width / height <= 1.2:
+        return None
+    n = 128
+    small = img.resize((n, n), Image.Resampling.BOX)
+    pixels = list(zip(*[iter(small.tobytes())] * 4))  # RGBA tuples
+
+    border = [pixels[y * n + x] for y in range(n) for x in range(n) if min(x, y, n - 1 - x, n - 1 - y) < 2]
+    transparent = sum(p[3] < 16 for p in border) >= 0.95 * len(border)
+    if transparent:
+        mask = [p[3] >= 128 for p in pixels]
+    else:
+        base = tuple(sorted(p[c] for p in border)[len(border) // 2] for c in range(3))
+        def differs(p, limit):
+            return max(abs(p[c] - base[c]) for c in range(3)) > limit
+        if sum(p[3] >= 240 and not differs(p, 12) for p in border) < 0.95 * len(border):
+            return None
+        mask = [p[3] >= 128 and differs(p, 32) for p in pixels]
+
+    foreground = [p for p, inside in zip(pixels, mask) if inside]
+    if not 0.01 * n * n <= len(foreground) <= 0.9 * n * n:
+        return None
+    colours: dict[tuple[int, int, int], int] = {}
+    for p in foreground:
+        key = (p[0] >> 5, p[1] >> 5, p[2] >> 5)
+        colours[key] = colours.get(key, 0) + 1
+    if sum(sorted(colours.values(), reverse=True)[:6]) < 0.85 * len(foreground):
+        return None
+
+    # thin strokes (text, chart lines) disappear when the shapes are eroded
+    shapes = Image.new("L", (n, n))
+    shapes.putdata([255 if inside else 0 for inside in mask])
+    if shapes.filter(ImageFilter.MinFilter(3)).histogram()[255] < 0.6 * len(foreground):
+        return None
+
+    light = sum(max(p[:3]) > 200 and min(p[:3]) > 200 for p in foreground) > 0.6 * len(foreground)
+    canvas = ((40, 40, 40) if light else (255, 255, 255)) if transparent else base
+    flat = Image.new("RGBA", (n, n), canvas + (255,))
+    flat.alpha_composite(small)
+    rgb = flat.convert("RGB")
+    sharp = 0
+    for dx, dy in ((1, 0), (0, 1)):
+        moved = ImageChops.difference(rgb, ImageChops.offset(rgb, dx, dy)).convert("L")
+        sharp += sum(moved.point(lambda v: 255 if v > 32 else 0).histogram()[255:])
+    if sharp > 0.08 * 2 * n * n:
+        return None
+    return canvas
+
+
+def _shrink_logo(path: str) -> bool:
+    """Redraw the cached WebP preview at `path` small on a wide canvas if it is a logo.
+
+    Runs once per download on a picture of at most 800 px; the rewritten file is the cached verdict.
+    """
+    from PIL import Image
+
+    try:
+        with Image.open(path, formats=("WEBP",)) as source:
+            if getattr(source, "is_animated", False):
+                return False
+            img = source.convert("RGBA")
+        background = _logo_background(img)
+        if background is None:
+            return False
+        img.thumbnail((LOGO_SIZE, LOGO_SIZE), Image.Resampling.LANCZOS)  # never enlarges
+        canvas = Image.new("RGBA", LOGO_CANVAS, background + (255,))
+        canvas.alpha_composite(img, ((LOGO_CANVAS[0] - img.width) // 2, (LOGO_CANVAS[1] - img.height) // 2))
+        temp_path = path + ".tmp"
+        canvas.convert("RGB").save(temp_path, format="WEBP", quality=90)
+        os.replace(temp_path, path)
+        return True
+    except Exception as e:  # the preview stays as it was
+        logger.warning(f"Logo check failed for {path}: {e}")
+        return False
+
+
 def _fetch_and_cache_image(image_url: str, urlhash: str) -> str | None:
     """
     Downloads an image URL and saves it in the persistent cache directory.
@@ -5473,6 +5572,8 @@ def _fetch_and_cache_image(image_url: str, urlhash: str) -> str | None:
         orig_size_str = _format_size(len(response_data))
         comp_size_str = _format_size(os.path.getsize(cached_path))
         logger.info(f"Compressed OG image to WebP (animated={is_anim}): {width}x{height} -> {new_w}x{new_h} ({orig_size_str} -> {comp_size_str})")
+        if not is_anim and not _is_post_picture(image_url) and _shrink_logo(cached_path):
+            logger.info(f"Preview image is a logo, drawn small: {image_url}")
         return cached_path
     except ImageRefused as refused:
         # not stored as it came either: the core would have to decode it

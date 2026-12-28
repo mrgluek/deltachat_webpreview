@@ -4,6 +4,10 @@ All notable changes to the Delta Chat WebPreview Bot will be documented in this 
 
 ## [Unreleased]
 
+### Changed
+- **A preview picture that is only a logo is drawn small** (220 px on a 640x260 canvas) instead of filling the bubble. It counts as a logo only if it is near-square, has a transparent or one-colour border, few colours, solid shapes and few sharp edges; photos, banners, screenshots, text cards, charts, animations and pictures of X, Instagram and Telegram posts stay as they are. Cards already cached keep the old picture until they expire (24 hours).
+- Cost: once per downloaded preview picture, on the cached copy of at most 800 px (about 20 ms CPU on a laptop for a logo). No extra request, database query or timer.
+
 ## [2.36.0] - 2026-12-25
 
 ### Added
